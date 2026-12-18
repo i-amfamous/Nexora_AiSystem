@@ -124,15 +124,15 @@
   /* ================= Orders ================= */
   A.views.orders = function (r) {
     var st = A.state.orderStatus || '';
-    var statuses = ['Draft', 'Confirmed', 'Processing', 'Out for delivery', 'Delivered', 'Cancelled'];
+    var statuses = ['Draft', 'On hold', 'Confirmed', 'Processing', 'Out for delivery', 'Delivered', 'Cancelled'];
     var rows = arr(NX.orders).filter(function (o) { return o && (!st || o.status === st); });
     var canCreate = ['finance', 'inventory'].indexOf(A.me.role) === -1;
     return '<div class="page">' + head('Orders', 'Totals are calculated by the server from current prices and recorded against the employee who created the order.', canCreate ? '<button class="btn" data-act="export">' + icon('download', 'i-s') + 'Export</button><button class="btn primary" data-act="new-order">' + icon('plus', 'i-s') + 'New order</button>' : '') +
       '<div class="card"><div class="toolbar"><div class="seg" role="group" aria-label="Filter by status"><button data-act="order-st" data-v="" aria-pressed="' + (!st) + '">All</button>' + statuses.map(function (s) { return '<button data-act="order-st" data-v="' + s + '" aria-pressed="' + (st === s) + '">' + s + '</button>'; }).join('') + '</div></div>' +
       '<div class="table-wrap"><table class="t"><thead><tr><th>Order</th><th>Customer</th><th>Items</th><th>Source</th><th>Status</th><th>Payment</th><th class="num">Total</th><th>Created by</th></tr></thead><tbody>' +
       (rows.length ? rows.map(function (o) {
-        var c = NX.customer(o.customer) || {}, by = NX.employee(o.by);
-        var byName = nm(by, 'Unknown');
+        var c = NX.customer(o.customer) || {};
+        var byName = whoName(o.by);
         var items = arr(o.items);
         return '<tr class="click" data-act="open-order" data-id="' + o.id + '" tabindex="0"><td><div class="strong">' + o.id + '</div><div class="small faint">' + esc(o.date || '') + '</div></td><td>' + esc(nm(c)) + '<div class="small faint">' + esc(c.company || '') + '</div></td>' +
           '<td class="small muted">' + items.length + ' item' + (items.length > 1 ? 's' : '') + '</td><td>' + UI.chan(o.channel, true) + '</td><td>' + UI.status(o.status) + (o.aiDraft ? ' <span class="badge ai">AI draft</span>' : '') + '</td><td>' + UI.status(o.pay) + '</td><td class="num strong">' + money(NX.orderTotal(o)) + '</td>' +
@@ -143,32 +143,45 @@
   A.mounts.orders = function (c, r) { if (r.sub === 'o' && r.id) openOrder(r.id); };
   A.actions['order-st'] = function (el) { A.state.orderStatus = el.getAttribute('data-v'); A.render(); };
   A.actions['open-order'] = function (el) { openOrder(el.getAttribute('data-id')); };
+  /* Order lifecycle. The server enforces it; the UI only offers valid moves. */
+  var ORDER_NEXT = { 'Draft': ['Confirmed'], 'On hold': ['Confirmed'], 'Confirmed': ['Processing'], 'Processing': ['Out for delivery'], 'Out for delivery': ['Delivered'], 'Delivered': [], 'Cancelled': [] };
+  function nextStatus(o) {
+    var next = arr(o.nextStatuses).length ? arr(o.nextStatuses) : (ORDER_NEXT[o.status] || []);
+    return next.filter(function (s) { return s !== 'Cancelled'; })[0] || '';
+  }
+  function whoName(id) {
+    var key = String(id || '');
+    if (key.indexOf('agent:') === 0) return nm(NX.byId(NX.agents, key.slice(6)), 'AI agent');
+    return nm(NX.employee(key), key ? 'Unknown' : 'System');
+  }
   function openOrder(id) {
     var o = NX.byId(NX.orders, id); if (!o) return;
     var c = NX.customer(o.customer) || {}, total = NX.orderTotal(o);
-    var byName = nm(NX.employee(o.by));
-    var flow = ['Draft', 'Confirmed', 'Processing', 'Out for delivery', 'Delivered'];
-    var next = flow[flow.indexOf(o.status) + 1];
+    var byName = whoName(o.by);
+    var next = nextStatus(o);
+    var lines = arr(o.lines).length ? arr(o.lines) : arr(o.items).map(function (it) { var p = NX.product(it[0]) || {}; return { productId: it[0], name: p.name, quantity: it[1], unitPrice: Number(p.price) || 0, lineTotal: (Number(p.price) || 0) * (Number(it[1]) || 0) }; });
+    var history = arr(o.history).slice().reverse();
+    var canCancel = o.status !== 'Cancelled' && o.status !== 'Delivered' && A.allowed('orders:cancel');
     UI.drawer({ title: o.id,
       head: '<div class="row" style="gap:8px"><h2>' + o.id + '</h2>' + UI.status(o.status) + UI.status(o.pay) + '</div><div class="small muted mt-8">' + esc(nm(c)) + (c.company ? ', ' + esc(c.company) : '') + '. Created ' + esc(o.date || '') + ' by ' + esc(byName) + '</div>',
-      body: (o.aiDraft ? '<div class="callout ai" style="margin-bottom:16px">' + icon('sparkle') + '<div>Prepared by an AI agent. It is a draft until a person confirms it. Confirmation is waiting in approvals.</div></div>' : '') +
+      body: (o.aiDraft ? '<div class="callout ai" style="margin-bottom:16px">' + icon('sparkle') + '<div>Prepared by an AI agent. It is a draft until a person confirms it in the approvals queue.</div></div>' : '') +
+        (o.status === 'On hold' ? '<div class="callout warn" style="margin-bottom:16px">' + icon('alert') + '<div><b>Waiting for stock.</b> ' + esc(arr(o.shortages).join('; ') || 'Some items are not in stock.') + ' It is confirmed automatically when the stock arrives.</div></div>' : '') +
+        (o.status === 'Cancelled' && o.cancelReason ? '<div class="callout" style="margin-bottom:16px">' + icon('info') + '<div>Cancelled: ' + esc(o.cancelReason) + '</div></div>' : '') +
         '<div class="card"><table class="t"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th></tr></thead><tbody>' +
-        arr(o.items).map(function (it) { var p = NX.product(it[0]) || {}; var price = Number(p.price) || 0; var qty = Number(it[1]) || 0; return '<tr><td>' + esc(nm(p)) + '<div class="small faint">' + esc(p.sku || '') + '</div></td><td class="num">' + qty + '</td><td class="num">' + money(price) + '</td><td class="num">' + money(price * qty) + '</td></tr>'; }).join('') +
+        lines.map(function (l) { var p = NX.product(l.productId) || {}; return '<tr><td>' + esc(l.name || nm(p)) + '<div class="small faint">' + esc(p.sku || '') + '</div></td><td class="num">' + (Number(l.quantity) || 0) + '</td><td class="num">' + money(l.unitPrice || 0) + '</td><td class="num">' + money(l.lineTotal || 0) + '</td></tr>'; }).join('') +
         '<tr><td colspan="3" class="strong">Total</td><td class="num strong">' + money(total) + '</td></tr></tbody></table></div>' +
         '<h3 style="margin:20px 0 10px">History</h3><ul class="timeline">' +
-          (o.status !== 'Draft' ? '<li class="good"><div>Status changed to ' + esc(o.status) + '</div><div class="when">' + esc(o.date || '') + ', ' + esc(byName) + '</div></li>' : '') +
-          (o.pay === 'Paid' ? '<li class="good"><div>Payment recorded</div><div class="when">' + esc(o.date || '') + '</div></li>' : '') +
-          '<li class="' + (o.aiDraft ? 'ai' : '') + '"><div>Order created from ' + channelName(o.channel) + '</div><div class="when">' + esc(o.date || '') + ', ' + (o.aiDraft ? 'AI agent' : esc(byName)) + '</div></li></ul>',
-      foot: (o.status !== 'Cancelled' && o.status !== 'Delivered' ? '<button class="btn danger" data-act="order-cancel" data-id="' + o.id + '">Cancel order</button><span style="flex:1"></span>' : '') +
-        (A.can('finance') ? '<button class="btn" data-act="new-invoice" data-order="' + o.id + '">' + icon('invoice', 'i-s') + 'Create invoice</button>' : '') +
-        (next && !o.aiDraft ? '<button class="btn primary" data-act="order-next" data-id="' + o.id + '">Mark as ' + next.toLowerCase() + '</button>' : '') +
+          (history.length ? history.map(function (h) { return '<li class="' + (h.status === 'Cancelled' ? 'bad' : String(h.by || '').indexOf('agent:') === 0 ? 'ai' : 'good') + '"><div>' + esc(h.status || h.action || 'Updated') + (h.reason ? ': ' + esc(h.reason) : '') + '</div><div class="when">' + esc(UI.when(h.at)) + ', ' + esc(whoName(h.by)) + '</div></li>'; }).join('')
+            : '<li><div>Order created from ' + channelName(o.channel) + '</div><div class="when">' + esc(o.date || '') + ', ' + esc(byName) + '</div></li>') + '</ul>',
+      foot: (canCancel ? '<button class="btn danger" data-act="order-cancel" data-id="' + o.id + '">Cancel order</button><span style="flex:1"></span>' : '') +
+        (A.can('finance') && o.status !== 'Cancelled' && o.status !== 'Draft' && !arr(NX.invoices).some(function (v) { return v.order === o.id && v.status !== 'Cancelled'; }) ? '<button class="btn" data-act="new-invoice" data-order="' + o.id + '">' + icon('invoice', 'i-s') + 'Create invoice</button>' : '') +
+        (next && !o.aiDraft && A.allowed('orders:update') ? '<button class="btn primary" data-act="order-next" data-id="' + o.id + '">Mark as ' + next.toLowerCase() + '</button>' : '') +
         (o.aiDraft && A.can('agents') ? '<a class="btn primary" href="#/agents/approvals">Review approval</a>' : '')
     });
   }
   A.actions['order-next'] = function (el) {
     var o = NX.byId(NX.orders, el.getAttribute('data-id')); if (!o) return;
-    var flow = ['Draft', 'Confirmed', 'Processing', 'Out for delivery', 'Delivered'];
-    var next = flow[flow.indexOf(o.status) + 1]; if (!next) return;
+    var next = nextStatus(o); if (!next) return;
     return NXActions.run(function () { return NXApi.mutate('POST', '/orders/' + o.id + '/status', { status: next }); }, o.id + ' marked as ' + next.toLowerCase()).then(function (result) { if (result) UI.closeAll(); return result; });
   };
   A.actions['order-cancel'] = function (el) {
@@ -249,7 +262,7 @@
         }).join('') + '</tbody></table></div></div>';
     } else if (tab === 'movements') {
       body = '<div class="card"><table class="t"><thead><tr><th>When</th><th>Product</th><th>Type</th><th class="num">Change</th><th class="num">Balance after</th><th>Reference</th><th>By</th></tr></thead><tbody>' +
-        (arr(NX.movements).length ? arr(NX.movements).map(function (m) { var e = NX.employee(m.by); return '<tr><td class="small muted nowrap">' + esc(m.when || '') + '</td><td class="strong">' + esc(nm(NX.product(m.product))) + '</td><td><span class="badge outline">' + esc(m.type || '') + '</span></td><td class="num ' + (m.qty > 0 ? 'up' : 'down') + '">' + (m.qty > 0 ? '+' : '') + (m.qty || 0) + '</td><td class="num">' + (m.after || 0) + '</td><td class="small">' + esc(m.ref || '') + '</td><td class="small">' + esc(nm(e)) + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('No stock movements yet', 'Adjustments appear here once stock is recorded.') + '</td></tr>') +
+        (arr(NX.movements).length ? arr(NX.movements).map(function (m) { var e = NX.employee(m.by); return '<tr><td class="small muted nowrap">' + esc(UI.when(m.when || '')) + '</td><td class="strong">' + esc(nm(NX.product(m.product))) + '</td><td><span class="badge outline">' + esc(m.type || '') + '</span></td><td class="num ' + (m.qty > 0 ? 'up' : 'down') + '">' + (m.qty > 0 ? '+' : '') + (m.qty || 0) + '</td><td class="num">' + (m.after || 0) + '</td><td class="small">' + esc(m.ref || '') + '</td><td class="small">' + esc(nm(e)) + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('No stock movements yet', 'Adjustments appear here once stock is recorded.') + '</td></tr>') +
         '</tbody></table></div>';
     } else if (tab === 'suppliers') {
       body = '<div class="card"><table class="t"><thead><tr><th>Supplier</th><th>Contact</th><th>Lead time</th><th>Terms</th><th class="num">Products</th><th class="num">Open requests</th></tr></thead><tbody>' +
@@ -257,12 +270,56 @@
         '</tbody></table></div>';
     } else {
       body = '<div class="card"><table class="t"><thead><tr><th>Request</th><th>Supplier</th><th>Items</th><th class="num">Total</th><th>Requested by</th><th>Status</th><th></th></tr></thead><tbody>' +
-        (arr(NX.purchaseRequests).length ? arr(NX.purchaseRequests).map(function (p) { return '<tr><td class="strong">' + p.id + '<div class="small faint">' + esc(p.date || '') + '</div></td><td>' + esc(nm(NX.supplier(p.supplier), 'No supplier')) + '</td><td class="small">' + esc(p.items || '') + '</td><td class="num">' + money(p.total || 0) + '</td><td>' + (p.byType === 'ai' ? '<span class="badge ai">' + icon('sparkle', 'i-s') + esc(p.by || 'AI agent') + '</span>' : esc(p.by || '')) + '</td><td>' + UI.status(p.status) + '</td><td>' + (p.status === 'Pending approval' && A.can('agents') ? '<a class="btn sm" href="#/agents/approvals">Review</a>' : '') + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('No purchase requests yet', 'Requests appear here once they are submitted.') + '</td></tr>') +
+        (arr(NX.purchaseRequests).length ? arr(NX.purchaseRequests).map(function (p) { return '<tr><td class="strong">' + p.id + '<div class="small faint">' + esc(p.date || '') + '</div></td><td>' + esc(nm(NX.supplier(p.supplier), 'No supplier')) + '</td><td class="small">' + esc(p.items || '') + '</td><td class="num">' + money(p.total || 0) + '</td><td>' + (p.byType === 'ai' ? '<span class="badge ai">' + icon('sparkle', 'i-s') + esc(p.by || 'AI agent') + '</span>' : esc(p.by || '')) + '</td><td>' + UI.status(p.status) + (p.reviewer ? '<div class="small faint">' + esc(p.reviewer) + '</div>' : '') + '</td><td class="nowrap">' + prActions(p) + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('No purchase requests yet', 'Requests appear here once they are submitted.') + '</td></tr>') +
         '</tbody></table></div>';
     }
     return '<div class="page">' + head('Products and inventory', NX.products.length + ' products. Stock value at cost ' + money(stockValue, { dp: 0 }) + '.', canAdjust ? (tab === 'requests' ? '<button class="btn primary" data-act="new-pr">' + icon('plus', 'i-s') + 'New purchase request</button>' : '<button class="btn primary" data-act="new-product">' + icon('plus', 'i-s') + 'New product</button>') : '') +
       (low ? '<div class="callout warn" style="margin-bottom:16px">' + icon('alert') + '<div style="flex:1"><b>' + low + ' products at or below their alert level.</b> Review stock before it runs out.</div><button class="btn sm" data-act="prod-low">Show low stock</button></div>' : '') +
       tabBar('inventory', [['', 'Products', NX.products.length], ['movements', 'Stock movements'], ['suppliers', 'Suppliers', NX.suppliers.length], ['requests', 'Purchase requests', NX.purchaseRequests.length]], tab) + body + '</div>';
+  };
+  function prActions(p) {
+    var mine = p.requestedBy && A.me && p.requestedBy === A.me.emp && A.me.role !== 'owner';
+    if (p.status === 'Pending approval' && A.allowed('purchaseRequests:approve') && !mine) {
+      return '<button class="btn sm primary" data-act="pr-approve" data-id="' + esc(p.id) + '">Approve</button> <button class="btn sm" data-act="pr-reject" data-id="' + esc(p.id) + '">Reject</button>';
+    }
+    if (p.status === 'Pending approval') return '<span class="small faint">Waiting for a manager</span>';
+    if (p.status === 'Approved' && A.allowed('inventory:adjust')) return '<button class="btn sm" data-act="pr-receive" data-id="' + esc(p.id) + '">Receive stock</button>';
+    return '';
+  }
+  A.actions['pr-approve'] = function (el) {
+    var id = el.getAttribute('data-id');
+    return NXActions.run(function () { return NXApi.mutate('POST', '/purchase-requests/' + id + '/approve', { approved: true }); }, id + ' approved');
+  };
+  A.actions['pr-reject'] = function (el) {
+    var id = el.getAttribute('data-id');
+    UI.modal({ title: 'Reject ' + id, ok: 'Reject request', body: UI.field({ label: 'Reason', type: 'textarea', required: true, name: 'note', err: 'Tell the requester why, so they know what to do next.' }),
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn danger solid" data-ok>Reject request</button>',
+      onOk: function (m) {
+        if (!UI.validate(m)) return false;
+        var note = m.querySelector('[name=note]').value.trim();
+        return NXActions.run(function () { return NXApi.mutate('POST', '/purchase-requests/' + id + '/approve', { approved: false, note: note }); }, id + ' rejected');
+      } });
+  };
+  A.actions['pr-receive'] = function (el) {
+    var pr = NX.byId(NX.purchaseRequests, el.getAttribute('data-id')); if (!pr) return;
+    var planned = arr(pr.lines);
+    var supplierProducts = arr(NX.products).filter(function (p) { return p && (!pr.supplier || p.supplier === pr.supplier); });
+    var rows = planned.length ? planned : [{ productId: (supplierProducts[0] || {}).id || '', quantity: 1 }];
+    var options = (supplierProducts.length ? supplierProducts : arr(NX.products));
+    UI.modal({ title: 'Receive ' + pr.id, ok: 'Add to stock', wide: true,
+      body: '<p class="muted" style="margin-bottom:12px">Enter what actually arrived. Stock is increased with a movement that references ' + esc(pr.id) + ', and orders waiting for these products are confirmed automatically.</p>' +
+        '<div class="card"><table class="t"><thead><tr><th>Product</th><th style="width:120px">Quantity</th></tr></thead><tbody>' +
+        rows.map(function (line, i) {
+          return '<tr><td><select class="input input-sm" name="p' + i + '" aria-label="Product">' + options.map(function (p) { return '<option value="' + esc(p.id) + '"' + (p.id === line.productId ? ' selected' : '') + '>' + esc(nm(p)) + '</option>'; }).join('') + '</select></td>' +
+            '<td><div class="field"><input class="input input-sm" type="number" min="0" value="' + (Number(line.quantity) || 0) + '" name="q' + i + '" aria-label="Quantity received"></div></td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<p class="hint mt-12">Set a quantity to 0 if that item did not arrive. Items: ' + esc(pr.items || '') + '</p><p class="small mt-8" id="rcverr" style="color:var(--bad);display:none">Enter at least one quantity greater than zero.</p>',
+      onOk: function (m) {
+        var lines = rows.map(function (_, i) { return { productId: m.querySelector('[name=p' + i + ']').value, quantity: parseInt(m.querySelector('[name=q' + i + ']').value, 10) || 0 }; }).filter(function (l) { return l.productId && l.quantity > 0; });
+        m.querySelector('#rcverr').style.display = lines.length ? 'none' : '';
+        if (!lines.length) return false;
+        return NXActions.run(function () { return NXApi.mutate('POST', '/purchase-requests/' + pr.id + '/receive', { lines: lines }); }, 'Stock received for ' + pr.id);
+      } });
   };
   A.mounts.inventory = function (c, r) { if (r.sub === 'p' && r.id) { var b = c.querySelector('[data-act="adjust"][data-id="' + r.id + '"]'); if (b) A.actions.adjust(b); } };
   A.actions['prod-q'] = function (el) { A.state.prodQ = el.value; var p = el.selectionStart; A.render(); var n = document.querySelector('[data-input="prod-q"]'); n.focus(); n.setSelectionRange(p, p); };
@@ -274,7 +331,7 @@
     UI.modal({ title: 'Adjust stock: ' + nm(p), ok: 'Record movement',
       body: '<p class="muted" style="margin-bottom:14px">Currently <b class="num" style="color:var(--text)">' + p.stock + '</b> in stock. Every adjustment is recorded with your name and reason.</p><div class="form-grid">' +
         UI.field({ label: 'Movement', type: 'select', options: ['Received from supplier', 'Return from customer', 'Damaged or lost', 'Stock count correction'], name: 'type', required: true }) +
-        UI.field({ label: 'Quantity', type: 'number', name: 'qty', required: true, min: 1, err: 'Enter a quantity of 1 or more.' }) +
+        UI.field({ label: 'Quantity (for a count correction, the counted quantity)', type: 'number', name: 'qty', required: true, min: 0, err: 'Enter a quantity of 0 or more.' }) +
         UI.field({ label: 'Alert when stock falls to', type: 'number', name: 'thr', value: p.threshold, required: true, min: 0 }) +
         UI.field({ label: 'Reference or reason', name: 'ref', required: true, placeholder: 'PR number, order or note' }) + '</div>' +
         '<p class="small mt-12" id="negerr" style="color:var(--bad);display:none">This would take stock below zero. Check the quantity or do a stock count correction.</p>',
@@ -282,10 +339,14 @@
         if (!UI.validate(m)) return false;
         var f = A.readForm(m), q = +f.qty, neg = f.type === 'Damaged or lost';
         if (neg && q > p.stock) { m.querySelector('#negerr').style.display = ''; return false; }
-        var delta = neg ? -q : q;
+        // A stock count correction records the counted quantity; the difference is the movement.
+        var delta = f.type === 'Stock count correction' ? q - (Number(p.stock) || 0) : neg ? -q : q;
+        var thresholdChanged = Number(f.thr) !== Number(p.threshold);
+        if (!delta && !thresholdChanged) { m.querySelector('#negerr').textContent = 'The counted quantity matches the current stock, so there is nothing to record.'; m.querySelector('#negerr').style.display = ''; return false; }
         return NXActions.run(async function () {
-          await NXApi.mutate('POST', '/products/' + p.id + '/adjust', { delta: delta, reason: f.ref, reference: f.ref });
-          await NXApi.mutate('PATCH', '/products/' + p.id, { threshold: +f.thr, thr: +f.thr });
+          var types = { 'Received from supplier': 'Received', 'Return from customer': 'Return', 'Damaged or lost': 'Damaged or lost', 'Stock count correction': 'Stock count correction' };
+          if (delta) await NXApi.mutate('POST', '/products/' + p.id + '/adjust', { delta: delta, reason: f.ref, type: types[f.type] || '' });
+          if (thresholdChanged) await NXApi.mutate('PATCH', '/products/' + p.id, { threshold: +f.thr });
         }, 'Stock updated for ' + nm(p));
       } });
   };
@@ -311,7 +372,7 @@
       onOk: function (m) {
         if (!UI.validate(m)) return false;
         var f = A.readForm(m);
-        var body = { supplier: f.sup, sup: f.sup, items: f.items.split('\n').join(', '), total: +f.total, status: 'Pending approval', by: nm(NX.employee(A.me && A.me.emp)), byType: 'human', date: todayISO() };
+        var body = { supplier: f.sup, items: f.items.split('\n').map(function (x) { return x.trim(); }).filter(Boolean).join(', '), total: +f.total };
         return NXActions.run(function () { return NXApi.mutate('POST', '/purchase-requests', body); }, 'Purchase request submitted for approval').then(function (result) { if (result) A.go('#/inventory/requests'); return result; });
       } });
   };
@@ -341,12 +402,12 @@
     } else if (tab === 'payments') {
       body = '<div class="callout info" style="margin-bottom:16px">' + icon('shield') + '<div><b>Verified</b> payments were confirmed by a payment provider. <b>Manually recorded</b> payments were entered by a person and should be checked against the bank statement. AI agents can never mark a payment as received.</div></div>' +
         '<div class="card"><table class="t"><thead><tr><th>Payment</th><th>Customer</th><th>Invoice</th><th>Method</th><th class="num">Amount</th><th>Verification</th><th>Reference</th><th>Recorded by</th></tr></thead><tbody>' +
-        (payments.length ? payments.map(function (p) { return '<tr><td class="strong">' + p.id + '<div class="small faint">' + esc(p.when || '') + '</div></td><td>' + esc(nm(NX.customer(p.customer))) + '</td><td class="small">' + esc(p.invoice || '') + '</td><td>' + esc(p.method || '') + '</td><td class="num strong">' + money(p.amount || 0) + '</td>' +
+        (payments.length ? payments.map(function (p) { return '<tr><td class="strong">' + p.id + '<div class="small faint">' + esc(UI.when(p.when || '')) + '</div></td><td>' + esc(nm(NX.customer(p.customer))) + '</td><td class="small">' + esc(p.invoice || '') + '</td><td>' + esc(p.method || '') + '</td><td class="num strong">' + money(p.amount || 0) + '</td>' +
           '<td>' + (p.verified ? '<span class="badge good">' + icon('shield', 'i-s') + 'Verified' + (p.provider ? ' by ' + esc(p.provider) : '') + '</span>' : '<span class="badge warn">' + icon('user', 'i-s') + 'Manually recorded</span>') + '</td><td class="small muted">' + esc(p.ref || '') + '</td><td class="small">' + esc(p.by || '') + '</td></tr>'; }).join('') : '<tr><td colspan="8">' + UI.empty('No payments yet', 'Payments appear here once they are recorded.') + '</td></tr>') +
         '</tbody></table></div>';
     } else if (tab === 'expenses') {
       body = '<div class="card"><table class="t"><thead><tr><th>Expense</th><th>Date</th><th>Category</th><th>Description</th><th class="num">Amount</th><th>Submitted by</th><th>Status</th></tr></thead><tbody>' +
-        (expenses.length ? expenses.map(function (e) { return '<tr><td class="strong">' + e.id + '</td><td class="small muted">' + esc(e.date || '') + '</td><td><span class="tag">' + esc(e.cat || '') + '</span></td><td>' + esc(e.desc || '') + '</td><td class="num">' + money(e.amount || 0) + '</td><td class="small">' + esc(nm(NX.employee(e.by))) + '</td><td>' + UI.status(e.status) + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('No expenses yet', 'Expenses appear here once they are recorded.') + '</td></tr>') +
+        (expenses.length ? expenses.map(function (e) { return '<tr><td class="strong">' + e.id + '</td><td class="small muted">' + esc(UI.when(e.date || '')) + '</td><td><span class="tag">' + esc(e.cat || '') + '</span></td><td>' + esc(e.desc || '') + '</td><td class="num">' + money(e.amount || 0) + '</td><td class="small">' + esc(nm(NX.employee(e.by))) + '</td><td>' + UI.status(e.status) + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('No expenses yet', 'Expenses appear here once they are recorded.') + '</td></tr>') +
         '</tbody></table></div>';
     } else {
       var monthKeys = [], monthLabels = [], now = new Date();
@@ -398,7 +459,7 @@
         '</tbody></table></div>' +
         '<h3 style="margin:20px 0 10px">Payments</h3>' +
         (payments.length ? '<div class="card"><table class="t"><thead><tr><th>Payment</th><th>Method</th><th class="num">Amount</th><th>Verification</th></tr></thead><tbody>' +
-          payments.map(function (p) { return '<tr><td class="strong">' + esc(p.id) + '<div class="small faint">' + esc(p.when || '') + '</div></td><td>' + esc(p.method || '') + '</td><td class="num">' + money(p.amount || 0) + '</td><td>' + (p.verified ? '<span class="badge good">Verified</span>' : '<span class="badge warn">Manual</span>') + '</td></tr>'; }).join('') +
+          payments.map(function (p) { return '<tr><td class="strong">' + esc(p.id) + '<div class="small faint">' + esc(UI.when(p.when || '')) + '</div></td><td>' + esc(p.method || '') + '</td><td class="num">' + money(p.amount || 0) + '</td><td>' + (p.verified ? '<span class="badge good">Verified</span>' : '<span class="badge warn">Manual</span>') + '</td></tr>'; }).join('') +
           '</tbody></table></div>' : UI.empty('No payments recorded', 'Payments against this invoice will appear here.')),
       foot: (bal > 0 ? '<button class="btn" data-act="remind" data-id="' + v.id + '">Send reminder</button><button class="btn primary" data-act="record-pay" data-id="' + v.id + '">Record payment</button>' : '')
     });
@@ -452,14 +513,14 @@
       UI.field({ label: 'Amount', type: 'number', min: 0.01, required: true, name: 'amt' }) +
       UI.field({ label: 'Date', type: 'date', required: true, value: todayISO(), name: 'date' }) +
       UI.field({ label: 'Receipt', type: 'file', name: 'file' }) +
-      UI.field({ label: 'Description', required: true, span: true, name: 'desc' }) + '</div><p class="hint mt-12">Larger expenses go to the business owner for approval.</p>',
+      UI.field({ label: 'Description', required: true, span: true, name: 'desc' }) + '</div><p class="hint mt-12">Expenses above ' + money(Number((NX.business && NX.business.expenseApprovalThreshold) || 1000), { dp: 0 }) + ' wait for approval by the owner or an administrator.</p>',
       onOk: function (m) {
         if (!UI.validate(m)) return false;
         var f = A.readForm(m);
         var input = m.querySelector('[name=file]'), file = input && input.files && input.files[0];
         return NXActions.run(async function () {
           var uploaded = file ? await NXActions.uploadFile(file, {}) : null;
-          var body = { category: f.cat, cat: f.cat, amount: +f.amt, amt: +f.amt, date: f.date, description: f.desc, desc: f.desc, status: +f.amt > 1000 ? 'Pending approval' : 'Approved' };
+          var body = { category: f.cat, amount: +f.amt, date: f.date, description: f.desc };
           if (uploaded && uploaded.id) body.receiptFileId = uploaded.id;
           return NXApi.mutate('POST', '/expenses', body);
         }, 'Expense submitted').then(function (result) { if (result) A.go('#/finance/expenses'); return result; });
@@ -621,14 +682,14 @@
     t = t || {};
     return '<div class="form-grid">' + UI.field({ label: 'Title', required: true, name: 'title', value: t.title, span: true }) + UI.field({ label: 'Description', type: 'textarea', name: 'desc', value: t.desc, span: true }) +
       UI.field({ label: 'Assign to', type: 'select', required: true, options: arr(NX.employees).filter(function (e) { return e && e.status === 'active'; }).map(function (e) { return [e.id, nm(e)]; }), value: t.who || (A.me && A.me.emp), name: 'who' }) +
-      UI.field({ label: 'Due date', required: true, name: 'due', value: t.due || '', placeholder: 'For example 28 Nov' }) +
+      UI.field({ label: 'Due date', type: 'date', required: true, name: 'due', value: t.dueDate || (/^\d{4}-\d{2}-\d{2}$/.test(String(t.due || '')) ? t.due : '') || todayISO() }) +
       UI.field({ label: 'Priority', type: 'select', required: true, options: [['1', 'Low'], ['2', 'Normal'], ['3', 'High'], ['4', 'Urgent']], value: String(t.prio || 2), name: 'prio' }) +
       UI.field({ label: 'Status', type: 'select', required: true, options: ['To do', 'In progress', 'In review', 'Done'], value: t.status || 'To do', name: 'status' }) + '</div>';
   }
   function taskBody(f) {
     var e = NX.employee(f.who), dept = e ? e.dept : '';
     return {
-      title: f.title, description: f.desc, desc: f.desc, who: f.who, due: f.due,
+      title: f.title, description: f.desc, desc: f.desc, who: f.who, dueDate: f.due,
       priority: +f.prio, prio: +f.prio, status: f.status, department: dept, dept: dept
     };
   }

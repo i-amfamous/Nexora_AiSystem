@@ -80,7 +80,7 @@
     if (data.conversations) {
       data.conversations = data.conversations.map(function (c) {
         return Object.assign({}, c, {
-          prio: c.prio !== undefined ? c.prio : asNumber(c.priority, 0),
+          prio: typeof c.prio === 'number' ? c.prio : ({ low: 1, normal: 2, medium: 2, high: 3, urgent: 4 }[String(c.prio || c.priority || '').toLowerCase()] || asNumber(c.priority, 2)),
           cat: c.cat || c.category || 'General',
           handler: c.handler || c.mode || 'ai',
           time: c.time || c.last || '',
@@ -88,10 +88,18 @@
         });
       });
     }
+    if (data.invoices) {
+      var INVOICE_LABELS = { 'Part paid': 'Partially paid', 'Sent': 'Unpaid' };
+      data.invoices = data.invoices.map(function (invoice) {
+        return Object.assign({}, invoice, { status: INVOICE_LABELS[invoice.status] || invoice.status });
+      });
+    }
     if (data.tasks) {
+      var TASK_PRIORITY = { low: 1, normal: 2, medium: 2, high: 3, urgent: 4 };
       data.tasks = data.tasks.map(function (task) {
+        var named = TASK_PRIORITY[String(task.priority || '').toLowerCase()];
         return Object.assign({}, task, {
-          prio: task.prio !== undefined ? task.prio : asNumber(task.priority, 0),
+          prio: task.prio !== undefined ? task.prio : (named || asNumber(task.priority, 2)),
           dept: task.dept || task.department || ''
         });
       });
@@ -134,7 +142,10 @@
         var conds = (workflow.conditions || []).map(function (condition) {
           return [condition.field, condition.operator === 'equals' ? 'is' : condition.operator === 'notEquals' ? 'is not' : condition.operator === 'greaterThan' ? 'is above' : condition.operator === 'lessThan' ? 'is below' : 'contains', String(condition.value)];
         });
+        var messages = {};
+        (workflow.actions || []).forEach(function (action, index) { if (action && action.type === 'send_message' && action.message) messages[index] = action.message; });
         return Object.assign({}, workflow, {
+          messages: messages,
           on: workflow.on !== undefined ? workflow.on : workflow.active === true,
           trigger: workflow.trigger || workflow.label || '',
           conds: workflow.conds || conds,

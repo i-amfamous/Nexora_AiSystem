@@ -1,4 +1,4 @@
-# Nexora — Unified Business Operating Platform
+# Nexora: Unified Business Operating Platform
 
 Nexora is a modular Node.js/TypeScript backend plus one shared web frontend for workspace
 management, people, customers, sales, inventory, finance, tasks, the unified inbox, workflow
@@ -8,21 +8,21 @@ no second client database.
 
 ## Architecture
 
-* `src/` — one deployable modular monolith: `core/` (auth, RBAC, store, queue, crypto, events,
+* `src/`: one deployable modular monolith: `core/` (auth, RBAC, store, queue, crypto, events,
   webhooks, AI orchestrator), `modules/` (business domains) and `api/` (versioned REST router and
   OpenAPI generator). `src/server.ts` listens on port 4000 by default.
-* `interface/` — dependency-free responsive UI served by `src/app.ts`; the same files are loaded
+* `interface/`: dependency-free responsive UI served by `src/app.ts`; the same files are loaded
   by Electron from `PUBLIC_URL`. It is never copied into the desktop package.
-* Persistence — development uses `DATA_STORE=file` (`FileStore`, `.data/nexora.json`) and an
+* Persistence: development uses `DATA_STORE=file` (`FileStore`, `.data/nexora.json`) and an
   in-process store-persisted queue. Production is fail-fast: `DATA_STORE=postgres` with
   `DATABASE_URL` selects the tenant-scoped `PostgresStore`, and `QUEUE_DRIVER=redis` selects the
   BullMQ worker while mirroring job state into the Store for monitoring/retry. `db/schema.sql` and
   `npm run migrate` define the PostgreSQL schema (RLS, indexes, functions). The PostgreSQL,
   Redis and SMTP integrations have not been exercised against live services in this environment
   (no local `psql`, Redis, SMTP credentials or Docker daemon), so validate them in staging.
-* Realtime — WebSocket events are attached to the same HTTP server, so authorised changes can be
+* Realtime: WebSocket events are attached to the same HTTP server, so authorised changes can be
   broadcast to connected clients.
-* Packaging — multi-stage `Dockerfile`, `docker-compose.yml` (backend healthcheck, file-store
+* Packaging: multi-stage `Dockerfile`, `docker-compose.yml` (backend healthcheck, file-store
   volume, PostgreSQL container and optional one-shot migration), and `desktop/` Electron wrappers.
 
 ## Quick start
@@ -34,7 +34,7 @@ npm start
 ```
 
 Open <http://localhost:4000>. With no `NODE_ENV`, the server runs locally and starts with an empty
-workspace — register your first business and owner account from the sign-in screen.
+workspace: register your first business and owner account from the sign-in screen.
 `npm run dev` runs TypeScript in watch mode; rebuild and restart to pick up changes.
 
 ### Configuration
@@ -89,7 +89,7 @@ development.
 npm test
 ```
 
-Runs `npm run build` then `node --test tests/*.test.js` (10 files, 17 tests) — API/auth/RBAC/
+Runs `npm run build` then `node --test tests/*.test.js` (11 files, 27 tests): business rules (order lifecycle and stock, purchasing, payments, approvals, workflows, AI replies and escalation, scheduler, role-filtered data), API/auth/RBAC/
 tenant isolation, durable queue behaviour, endpoint contracts, customer notes, CSV exports,
 file encryption, monitoring, signed-webhook/realtime/AI-approval security, production fail-fast,
 and a whole-system sweep that checks exact router/OpenAPI parity with the checked-in spec,
@@ -158,7 +158,21 @@ credentials (`CSC_LINK`/`CSC_KEY_PASSWORD`, `APPLE_ID`/`APPLE_TEAM_ID`/
 `APPLE_APP_SPECIFIC_PASSWORD`); unsigned local builds remain the default. Auto-update is not
 configured; see [`desktop/README.md`](desktop/README.md).
 
-## SRS v2.0 coverage — 19-row checklist
+## Business rules enforced by the server
+
+The UI never decides a business outcome; these rules live in the backend modules and are covered by `tests/logic.test.js`.
+
+* **Records.** Generic `PATCH` cannot change fields owned by a module (order totals and status, stock, invoice balances, payment verification, approval status, employee role and access). The error names the action to use instead.
+* **Orders.** Draft, On hold, Confirmed, Processing, Out for delivery, Delivered and Cancelled, with only valid moves allowed. Confirming takes stock out and records a sale movement; cancelling needs a reason and returns the stock. Orders that are short of stock are held and confirmed automatically when stock arrives. Customer lifetime value and order counts are recalculated from orders.
+* **Purchasing.** Requests are created as pending, decided by someone other than the requester (a reason is required to reject), and received into stock with movements that reference the request.
+* **Finance.** An order can only be invoiced once, for its own total. Manual payments need a reference, cannot exceed the balance and stay unverified; verification needs a connected payment provider. Invoices become Overdue after their due date. Expenses above the workspace threshold (default 1,000) wait for approval.
+* **Approvals.** Approving runs the action through its owning module (AI proposals, paused workflows, expenses). If the action fails, the approval stays pending.
+* **Inbox and AI.** Replies go to the customer's phone or email for that channel, wait if the channel is disconnected, and respect WhatsApp's 24-hour window. A person replying takes the conversation over. The Customer Support Agent answers AI-mode conversations from product and order records only, and hands payments, refunds, complaints and anything it cannot answer to the least busy person who can reply. Agent limits apply per agent.
+* **Workflows.** Triggers include customer, order, stock, invoice, payment, task deadline and a daily 08:00 schedule. Workflows set to stop for approval pause until approved. Run statistics, failures and retries (with the original event) are recorded.
+* **Access.** `/bootstrap` sends each role only the data it may read. Invited people sign in with their temporary password and must change it. Only the owner can grant the administrator or finance role, and nobody can change the owner or their own access.
+* **Dashboards.** Sales, orders, conversations and AI-handled series are calculated from records in the business time zone.
+
+## SRS v2.0 coverage: 19-row checklist
 
 The detailed FR-01..FR-15, NFR-01..NFR-41 and section-by-section matrix is in
 [`docs/SRS-coverage.md`](docs/SRS-coverage.md). Statuses are intentionally conservative.

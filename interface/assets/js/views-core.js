@@ -136,6 +136,36 @@
     });
   };
 
+  /* Median time from a customer's first message to the first reply, from recorded timestamps. */
+  function firstResponse(conversations) {
+    var waits = [];
+    arr(conversations).forEach(function (c) {
+      var msgs = arr(c && c.messages);
+      var firstIn = null, reply = null;
+      msgs.forEach(function (m) {
+        var t = Date.parse(m && m.at);
+        if (isNaN(t)) return;
+        if (m.dir === 'in' && firstIn === null) firstIn = t;
+        else if (m.dir === 'out' && firstIn !== null && reply === null && t >= firstIn) reply = t;
+      });
+      if (firstIn !== null && reply !== null) waits.push(reply - firstIn);
+    });
+    if (!waits.length) return 'None yet';
+    waits.sort(function (a, b) { return a - b; });
+    var s = Math.round(waits[Math.floor(waits.length / 2)] / 1000);
+    return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + (s % 60) + 's' : Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+  }
+
+  /* Show stored ISO timestamps as a local time, and today's date only when needed. */
+  function clock(value) {
+    var raw = String(value || '');
+    var t = /^\d{13}$/.test(raw) ? Number(raw) : /^\d{10}$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw);
+    if (isNaN(t) || raw.length < 10) return raw;
+    var d = new Date(t), now = new Date();
+    var hm = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    return d.toDateString() === now.toDateString() ? hm : d.getDate() + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()] + ', ' + hm;
+  }
+
   /* ================= Overview ================= */
   A.state.range = A.state.range || '30d';
   A.views.overview = function () {
@@ -144,16 +174,20 @@
     var hr = new Date().getHours();
     var greet = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
     var range = A.state.range;
-    var mult = { today: 1, '7d': 7, '30d': 30, q: 30 }[range] || 30;
-    var salesSeries = arr(NX.sales30).slice(-Math.min(30, mult));
-    var prevSeries = arr(NX.sales30prev).slice(-Math.min(30, mult));
+    var mult = { today: 1, '7d': 7, '30d': 30, q: 90 }[range] || 30;
+    // Daily series are calculated by the server from orders. The quarter uses the 90-day series.
+    var salesSeries = mult > 30 ? arr(NX.sales90) : arr(NX.sales30).slice(-mult);
+    var prevSeries = mult > 30 ? arr(NX.sales90prev) : arr(NX.sales30prev).slice(-mult);
+    var since = new Date(); since.setHours(0, 0, 0, 0); since.setDate(since.getDate() - (mult - 1));
+    var inRange = function (value) { var t = Date.parse(value); return !isNaN(t) && t >= since.getTime(); };
     var sales = salesSeries.reduce(function (a, b) { return a + b; }, 0);
     var prevSales = prevSeries.reduce(function (a, b) { return a + b; }, 0);
     var invoices = arr(NX.invoices);
-    var outstanding = invoices.reduce(function (a, v) { return a + (v.total - v.paid); }, 0);
-    var overdueAmt = invoices.filter(function (v) { return v.status === 'Overdue'; }).reduce(function (a, v) { return a + v.total - v.paid; }, 0);
-    var ordersN = arr(NX.orders).length;
-    var exp = arr(NX.expenses).reduce(function (a, e) { return a + e.amount; }, 0);
+    var openInvoices = invoices.filter(function (v) { return v && v.status !== 'Cancelled'; });
+    var outstanding = openInvoices.reduce(function (a, v) { return a + Math.max(0, (Number(v.total) || 0) - (Number(v.paid) || 0)); }, 0);
+    var overdueAmt = openInvoices.filter(function (v) { return v.status === 'Overdue'; }).reduce(function (a, v) { return a + Math.max(0, (Number(v.total) || 0) - (Number(v.paid) || 0)); }, 0);
+    var ordersN = arr(NX.orders).filter(function (o) { return o && o.status !== 'Cancelled' && o.status !== 'Draft' && inRange(o.createdAt); }).length;
+    var exp = arr(NX.expenses).filter(function (e) { return e && e.status !== 'Rejected' && inRange(e.date || e.createdAt); }).reduce(function (a, e) { return a + (Number(e.amount) || 0); }, 0);
     var conversations = arr(NX.conversations);
     var unanswered = conversations.filter(function (c) { return c && c.status !== 'Resolved' && c.unread; }).length;
     var lowStock = arr(NX.products).filter(function (p) { return p && p.stock <= p.threshold; });
@@ -164,9 +198,9 @@
 
     var kpis = '<section class="kpis" aria-label="Key figures">' +
       (A.can('sales') || A.can('finance') ? kpi('Total sales', money(sales, { dp: 0 }), deltaHtml) : '') +
-      kpi('Orders created', String(ordersN), 'Recorded in this workspace') +
+      kpi('Orders created', String(ordersN), 'Confirmed or held, ' + rangeLabel) +
       (A.can('finance') ? kpi('Outstanding invoices', money(outstanding, { dp: 0 }), overdueAmt ? '<span class="down">' + money(overdueAmt, { dp: 0 }) + '</span> overdue' : 'No overdue balance') : kpi('Unanswered conversations', String(unanswered), 'Across all channels')) +
-      (A.can('finance') ? kpi('Total expenses', money(exp, { dp: 0 }), 'From recorded expenses') : kpi('Low-stock products', String(lowStock.length), outOfStock ? outOfStock + ' out of stock' : 'None out of stock')) +
+      (A.can('finance') ? kpi('Total expenses', money(exp, { dp: 0 }), 'Recorded ' + rangeLabel) : kpi('Low-stock products', String(lowStock.length), outOfStock ? outOfStock + ' out of stock' : 'None out of stock')) +
       '</section>';
 
     var months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -208,7 +242,7 @@
     var row2 = [];
     if (A.can('inbox')) {
       var aiHandled = conversations.filter(function (c) { return c && c.handler === 'ai'; }).length;
-      var aiShare = conversations.length ? Math.round(aiHandled / conversations.length * 100) + '%' : '—';
+      var aiShare = conversations.length ? Math.round(aiHandled / conversations.length * 100) + '%' : 'None';
       var convSeries = arr(NX.convVolume);
       var convLabels = convSeries.map(function (_, i) {
         var d = new Date();
@@ -224,7 +258,7 @@
         ? UI.chart('ov-conv', { type: 'bar', height: 140, title: 'Conversations per day', labels: convLabels, tipLabels: convTipLabels, series: [{ name: 'Conversations', values: convSeries, color: 'var(--series-1)' }] })
         : UI.empty('No conversation data yet', 'Daily volume appears here once messages are recorded.');
       row2.push('<section class="card"><div class="card-head"><div><h2>Conversations</h2><div class="sub">Last 14 days, all channels</div></div><a class="btn sm" href="#/inbox">Open inbox</a></div><div class="card-body">' +
-        '<div class="row" style="gap:24px;margin-bottom:12px"><div><div class="kpi-label">Unanswered</div><div class="kpi-value" style="font-size:22px">' + unanswered + '</div></div><div><div class="kpi-label">First response</div><div class="kpi-value" style="font-size:22px">—</div></div><div><div class="kpi-label">Resolved by AI</div><div class="kpi-value" style="font-size:22px">' + aiShare + '</div></div></div>' + convChart +
+        '<div class="row" style="gap:24px;margin-bottom:12px"><div><div class="kpi-label">Unanswered</div><div class="kpi-value" style="font-size:22px">' + unanswered + '</div></div><div><div class="kpi-label">First response</div><div class="kpi-value" style="font-size:22px">' + firstResponse(conversations) + '</div></div><div><div class="kpi-label">Resolved by AI</div><div class="kpi-value" style="font-size:22px">' + aiShare + '</div></div></div>' + convChart +
         '</div></section>');
     }
     if (A.can('inventory')) {
@@ -278,7 +312,7 @@
       '</div>';
 
     function kpi(label, value, delta) {
-      var text = String(value == null ? '—' : value);
+      var text = String(value == null ? 'None' : value);
       var v = text.indexOf('GH') === 0 ? '<small>GH₵</small>' + text.replace(/^GH₵ /, '') : text;
       return '<div class="kpi"><div class="kpi-label">' + label + '</div><div class="kpi-value">' + v + '</div><div class="kpi-delta">' + delta + '</div></div>';
     }
@@ -352,9 +386,16 @@
         if (m.dir === 'event') return '<div class="sys-event">' + icon(/escalat/i.test(m.text) ? 'flag' : /took over/i.test(m.text) ? 'hand' : 'sparkle', 'i-s') + esc(m.text) + '</div>';
         if (m.dir === 'trace') return '<div class="tool-trace" title="Backend tools the agent used to get authoritative data">' + icon('layers', 'i-s') + ' Looked up: <code>' + esc(m.text) + '</code></div>';
         if (m.dir === 'note') return '<div class="msg note"><div class="bubble">' + icon('note', 'i-s') + ' ' + esc(m.text) + '</div><div class="m-meta" style="justify-content:center">Internal note, not visible to customer, ' + m.at + '</div></div>';
-        var who = m.dir === 'in' ? esc(String(custName).split(' ')[0]) : m.ai ? esc(cur.agent || 'AI agent') : m.by ? esc(String(nm(NX.employee(m.by))).split(' ')[0]) : 'You';
-        var st = m.status ? (m.status === 'read' ? icon('checks', 'i-s') + 'Read' : m.status === 'delivered' ? icon('checks', 'i-s') + 'Delivered' : icon('check', 'i-s') + 'Sent') : '';
-        return '<div class="msg ' + m.dir + (m.ai ? ' by-ai' : '') + '"><div class="bubble">' + esc(m.text) + (m.attach ? '\n<span class="tag mt-8">' + icon('paperclip', 'i-s') + '&nbsp;' + esc(m.attach) + '</span>' : '') + '</div><div class="m-meta">' + (m.ai ? icon('sparkle', 'i-s') : '') + who + ', ' + m.at + (st ? '<span class="row" style="gap:3px">' + st + '</span>' : '') + '</div></div>';
+        var who = m.dir === 'in' ? esc(String(custName).split(' ')[0]) : m.ai ? esc(m.by || cur.agent || 'AI agent') : String(m.by || '').indexOf('workflow:') === 0 ? 'Workflow' : m.by ? esc(String(nm(NX.employee(m.by))).split(' ')[0]) : 'You';
+        var ms = String(m.status || '').toLowerCase();
+        var st = !ms ? '' : ms === 'read' ? icon('checks', 'i-s') + 'Read'
+          : ms === 'delivered' ? icon('checks', 'i-s') + 'Delivered'
+          : ms === 'waiting for channel' ? icon('alert', 'i-s') + 'Waiting for the channel to be connected'
+          : ms === 'failed' ? icon('alert', 'i-s') + 'Not delivered'
+          : ms === 'retry scheduled' ? icon('clock', 'i-s') + 'Retrying'
+          : ms === 'queued' ? icon('clock', 'i-s') + 'Queued'
+          : icon('check', 'i-s') + 'Sent';
+        return '<div class="msg ' + m.dir + (m.ai ? ' by-ai' : '') + '"><div class="bubble">' + esc(m.text) + (m.attach ? '\n<span class="tag mt-8">' + icon('paperclip', 'i-s') + '&nbsp;' + esc(m.attach) + '</span>' : '') + '</div><div class="m-meta">' + (m.ai ? icon('sparkle', 'i-s') : '') + who + ', ' + esc(clock(m.at)) + (st ? '<span class="row" style="gap:3px">' + st + '</span>' : '') + '</div></div>';
       }).join('') + '</div>';
 
       var draft = cur.draft && !aiMode ? '<div class="draft"><div class="draft-head">' + icon('sparkle', 'i-s') + 'Suggested reply from ' + esc(cur.agent || 'AI agent') + '<span class="faint" style="font-weight:400;margin-left:auto">Not sent. Review before sending.</span></div><div class="draft-body">' + esc(cur.draft) + '</div><div class="draft-foot"><button class="btn sm ghost" data-act="draft-discard">Discard</button><button class="btn sm" data-act="draft-edit">Edit</button><button class="btn sm primary" data-act="draft-send">Send as is</button></div></div>'

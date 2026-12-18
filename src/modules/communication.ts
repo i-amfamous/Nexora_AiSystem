@@ -7,6 +7,36 @@ import { recordAudit } from '../core/audit.js';
 import { getAdapter, type NormalizedInbound } from '../core/webhooks.js';
 import type { StorageService } from '../core/storage.js';
 import { bus } from '../core/events.js';
+import { notifyEmployee, notifyPermission } from '../core/notify.js';
+
+export const CONVERSATION_STATUSES = ['Open', 'Pending', 'Resolved'];
+const PRIORITY_NAMES: Record<string, number> = { low: 1, normal: 2, medium: 2, high: 3, urgent: 4 };
+/** WhatsApp only allows free-form business replies within 24 hours of the customer's last message. */
+const WHATSAPP_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_MESSAGE_LENGTH = 4096;
+
+/** Priorities are stored as 1 (low) to 4 (urgent). */
+export function normalisePriority(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const numeric = Number(value);
+  if (Number.isInteger(numeric) && numeric >= 1 && numeric <= 4) return numeric;
+  const named = PRIORITY_NAMES[String(value).toLowerCase()];
+  return named || null;
+}
+
+/** Providers send times as epoch seconds, epoch milliseconds or ISO strings. Store ISO. */
+function providerTime(value: unknown): string {
+  const text = String(value ?? '').trim();
+  if (/^\d{10}$/.test(text)) return new Date(Number(text) * 1000).toISOString();
+  if (/^\d{13}$/.test(text)) return new Date(Number(text)).toISOString();
+  const parsed = Date.parse(text);
+  return Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
+}
+
+function messageTime(message: Record<string, unknown>): number {
+  const value = Date.parse(String(message.at || ''));
+  return Number.isNaN(value) ? Date.parse(String(message.createdAt || '')) : value;
+}
 
 export class CommunicationModule {
   constructor(
@@ -61,7 +91,7 @@ export class CommunicationModule {
         customer: customer?.id || '',
         channel: inbound.channel,
         status: 'Open',
-        priority: 'Normal',
+        priority: 2,
         category: 'General',
         mode: 'ai',
         unread: true,
@@ -87,7 +117,7 @@ export class CommunicationModule {
       dir: 'in',
       from: inbound.customerIdentifier,
       text: inbound.text,
-      at: inbound.timestamp || new Date().toISOString(),
+      at: providerTime(inbound.timestamp),
       status: 'Delivered',
       deliveryStatus: inbound.status || 'received',
       webhookEventId: eventId,
@@ -121,16 +151,12 @@ export class CommunicationModule {
       }
     }
 
-    await this.store.update('conversations', String(conversation.id), { unread: true, last: 'Just now' }, ctx);
-    await this.store.insert('notifications', {
-      title: `New ${inbound.channel} message`,
-      body: inbound.text.slice(0, 140),
-      type: 'message',
-      unread: true,
-      go: `#/inbox/${conversation.id}`,
-      recipientId: conversation.assignee || null,
-      channels: ['inApp', 'desktop']
-    }, ctx);
+    await this.store.update('conversations', String(conversation.id), { unread: true, last: 'Just now', lastInboundAt: message.at }, ctx);
+    // People are alerted when a person owns the conversation. While an AI agent
+    // handles it, the agent replies and only escalations reach the team.
+    const alert = { title: `New ${inbound.channel} message`, body: inbound.text.slice(0, 140), type: 'message', go: `#/inbox/${conversation.id}` };
+    if (conversation.assignee) await notifyEmployee(this.store, ctx, String(conversation.assignee), alert);
+    else if (conversation.mode === 'human') await notifyPermission(this.store, ctx, 'inbox:respond', alert);
     await recordAudit(storeSafe(this.store), ctx, {
       actorId: `integration:${inbound.channel}`,
       actorType: 'Integration',
@@ -148,50 +174,126 @@ export class CommunicationModule {
     return message;
   }
 
-  async reply(ctx: Context, conversationId: string, text: string, agentId?: string): Promise<Record<string, unknown>> {
+  /** Where a reply for this conversation is delivered: phone for messaging apps, email for email. */
+  async recipient(ctx: Context, conversation: Record<string, unknown>): Promise<string> {
+    const customer = await this.store.get<Record<string, unknown>>('customers', String(conversation.customer || ''), ctx);
+    const channel = String(conversation.channel || '');
+    if (!customer) return '';
+    if (channel === 'email') return String(customer.email || '');
+    if (channel === 'webchat') return String(customer.webchatSession || customer.id);
+    const identifier = await this.store.find<Record<string, unknown>>('customerIdentifiers', (i) => i.customerId === customer.id && i.type === channel, ctx);
+    return String(identifier?.value || customer.phone || '');
+  }
+
+  /** Website chat is built in; every other channel needs its integration connected. */
+  async channelReady(ctx: Context, channel: string): Promise<boolean> {
+    if (channel === 'webchat') return true;
+    const integration = await this.store.get<Record<string, unknown>>('integrations', channel, ctx);
+    return integration?.status === 'connected';
+  }
+
+  /** Record a visible timeline event (takeover, hand-back, escalation) in the conversation. */
+  async event(ctx: Context, conversationId: string, text: string): Promise<void> {
+    await this.store.insert('messages', {
+      id: `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      conversationId,
+      dir: 'event',
+      direction: 'event',
+      text,
+      at: new Date().toISOString(),
+      status: 'Recorded',
+      sentBy: ctx.employeeId
+    }, ctx);
+  }
+
+  async reply(ctx: Context, conversationId: string, text: string, agentId?: string, options: { template?: string; workflowId?: string } = {}): Promise<Record<string, unknown>> {
+    const body = String(text || '').trim();
+    if (!body) throw errors.badRequest('Write a message before sending');
+    if (body.length > MAX_MESSAGE_LENGTH) throw errors.badRequest(`Messages can be at most ${MAX_MESSAGE_LENGTH} characters`);
     const conversation = await this.store.get<Record<string, unknown>>('conversations', conversationId, ctx);
     if (!conversation) throw errors.notFound('Conversation not found');
-    if (conversation.status === 'Resolved') throw errors.conflict('Conversation is resolved');
+    if (conversation.status === 'Resolved') throw errors.conflict('Conversation is resolved. Reopen it to reply.');
     if (conversation.mode === 'human' && agentId) throw errors.conflict('A person has taken over this conversation');
-    const adapter = getAdapter(String(conversation.channel));
+    const channel = String(conversation.channel || 'webchat');
+
+    if (channel === 'whatsapp' && !options.template) {
+      const inbound = await this.store.list<Record<string, unknown>>('messages', (m) => m.conversationId === conversationId && (m.dir === 'in' || m.direction === 'in'), ctx);
+      const last = Math.max(0, ...inbound.map(messageTime).filter((value) => !Number.isNaN(value)));
+      if (last && Date.now() - last > WHATSAPP_WINDOW_MS) {
+        throw errors.conflict('WhatsApp only allows free-form replies within 24 hours of the customer\'s last message. Send an approved message template instead.', { templateRequired: true });
+      }
+    }
+
+    // A person replying to a conversation the AI is handling takes it over, so the
+    // agent never talks over them (FR-11 human takeover).
+    if (!agentId && !options.workflowId && conversation.mode !== 'human') {
+      await this.store.update('conversations', conversationId, { mode: 'human', assignee: conversation.assignee || ctx.employeeId }, ctx);
+      const name = String((await this.store.get<Record<string, unknown>>('employees', ctx.employeeId, ctx))?.name || 'A team member');
+      await this.event(ctx, conversationId, `${name} replied and took over from the AI agent`);
+    }
+
+    const to = await this.recipient(ctx, conversation);
+    const ready = await this.channelReady(ctx, channel);
     const messageId = `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const message = await this.store.insert('messages', {
       id: messageId,
       conversationId,
-      channel: conversation.channel,
+      customerId: conversation.customer || null,
+      channel,
       direction: 'out',
       dir: 'out',
-      text,
+      text: body,
+      to,
+      template: options.template || null,
       at: new Date().toISOString(),
-      status: 'Queued',
-      deliveryStatus: 'queued',
-      sentBy: agentId ? `agent:${agentId}` : ctx.employeeId
+      status: ready ? 'Queued' : 'Waiting for channel',
+      deliveryStatus: ready ? 'queued' : 'channel_disconnected',
+      sentBy: agentId ? `agent:${agentId}` : options.workflowId ? `workflow:${options.workflowId}` : ctx.employeeId
     }, ctx);
-    try {
-      const result = await adapter.send({ to: String(conversation.customer || ''), text });
-      await this.store.update('messages', messageId, {
-        status: result.status === 'queued' ? 'Queued' : 'Sent',
-        deliveryStatus: result.status,
-        externalId: result.providerMessageId
-      }, ctx);
-    } catch (error) {
-      await this.queue.enqueue(ctx, {
-        type: 'deliver_message',
-        payload: { messageId, conversationId, text, channel: conversation.channel, businessId: ctx.businessId },
-        ctx,
-        idempotencyKey: `deliver:${messageId}`
-      });
-      await this.store.update('messages', messageId, { status: 'Retry scheduled', deliveryStatus: 'failed' }, ctx);
+    if (ready) {
+      try {
+        if (!to) throw new Error('The customer has no address for this channel');
+        const result = await getAdapter(channel).send({ to, text: body, metadata: options.template ? { template: options.template } : undefined });
+        await this.store.update('messages', messageId, {
+          status: result.status === 'queued' ? 'Queued' : 'Sent',
+          deliveryStatus: result.status,
+          externalId: result.providerMessageId
+        }, ctx);
+      } catch (error) {
+        await this.queue.enqueue(ctx, {
+          type: 'deliver_message',
+          payload: { messageId, conversationId, text: body, to, channel, businessId: ctx.businessId },
+          ctx,
+          idempotencyKey: `deliver:${messageId}`
+        });
+        await this.store.update('messages', messageId, { status: 'Retry scheduled', deliveryStatus: 'failed', lastError: error instanceof Error ? error.message : String(error) }, ctx);
+      }
     }
-    await this.store.update('conversations', conversationId, { unread: false, last: 'Just now' }, ctx);
+    await this.store.update('conversations', conversationId, { unread: false, last: 'Just now', lastOutboundAt: new Date().toISOString(), draft: agentId ? conversation.draft : null }, ctx);
     await recordAudit(storeSafe(this.store), ctx, {
-      actorId: agentId || ctx.employeeId,
-      actorType: agentId ? 'AI agent' : 'Employee',
+      actorId: agentId || options.workflowId || ctx.employeeId,
+      actorType: agentId ? 'AI agent' : options.workflowId ? 'Workflow' : 'Employee',
       action: 'Sent conversation reply',
       resource: conversationId,
-      result: 'Success'
+      result: ready ? 'Success' : 'Queued',
+      meta: { channel, messageId, waitingForChannel: !ready }
     });
-    return message;
+    return (await this.store.get<Record<string, unknown>>('messages', messageId, ctx)) || message;
+  }
+
+  /** Send messages that were held while a channel was disconnected. */
+  async flushChannel(ctx: Context, channel: string): Promise<number> {
+    const waiting = await this.store.list<Record<string, unknown>>('messages', (m) => m.channel === channel && m.deliveryStatus === 'channel_disconnected', ctx);
+    for (const message of waiting) {
+      await this.store.update('messages', String(message.id), { status: 'Queued', deliveryStatus: 'queued' }, ctx);
+      await this.queue.enqueue(ctx, {
+        type: 'deliver_message',
+        payload: { messageId: message.id, conversationId: message.conversationId, text: message.text, to: message.to, channel, businessId: ctx.businessId },
+        ctx,
+        idempotencyKey: `deliver:${String(message.id)}:flush`
+      });
+    }
+    return waiting.length;
   }
 
   async assign(ctx: Context, conversationId: string, employeeId: string | null, teamId: string | null = null): Promise<Record<string, unknown>> {
@@ -201,36 +303,77 @@ export class CommunicationModule {
       const employee = await this.store.get<Record<string, unknown>>('employees', employeeId, ctx);
       if (!employee) throw errors.notFound('Employee not found');
     }
-    const updated = await this.store.update('conversations', conversationId, { assignee: employeeId, teamId, mode: employeeId ? 'human' : conversation.mode }, ctx);
+    if (employeeId) {
+      const employee = await this.store.get<Record<string, unknown>>('employees', employeeId, ctx);
+      if (employee?.status !== 'active') throw errors.conflict('Assign the conversation to an active employee');
+    }
+    const updated = await this.store.update('conversations', conversationId, { assignee: employeeId, teamId, mode: employeeId ? 'human' : conversation.mode, escalated: employeeId ? false : conversation.escalated }, ctx);
+    if (employeeId && conversation.mode !== 'human') {
+      const actor = String((await this.store.get<Record<string, unknown>>('employees', ctx.employeeId, ctx))?.name || 'A team member');
+      const target = employeeId === ctx.employeeId ? '' : ` and assigned it to ${String((await this.store.get<Record<string, unknown>>('employees', employeeId, ctx))?.name || employeeId)}`;
+      await this.event(ctx, conversationId, `${actor} took over from the AI agent${target}`);
+    }
     const assignment = await this.store.find<Record<string, unknown>>('conversationAssignments', (a) => a.conversationId === conversationId, ctx);
     if (assignment) await this.store.update('conversationAssignments', String(assignment.id), { employeeId, teamId }, ctx);
     await recordAudit(storeSafe(this.store), ctx, {
       actorId: ctx.employeeId,
       actorType: 'Employee',
-      action: employeeId ? 'Took over conversation from AI' : 'Unassigned conversation',
+      action: employeeId ? (conversation.mode !== 'human' ? 'Took over conversation from AI' : 'Assigned conversation') : 'Unassigned conversation',
       resource: conversationId,
       result: 'Success'
     });
-    await this.store.insert('notifications', {
-      title: employeeId ? 'Conversation assigned to you' : 'Conversation unassigned',
-      body: `${conversationId} was updated.`,
-      type: 'message',
-      unread: true,
-      go: `#/inbox/${conversationId}`,
-      recipientId: employeeId || ctx.employeeId,
-      channels: ['inApp', 'desktop']
-    }, ctx);
+    if (employeeId && employeeId !== ctx.employeeId) {
+      await notifyEmployee(this.store, ctx, employeeId, { title: 'Conversation assigned to you', body: `A ${String(conversation.channel)} conversation needs your attention.`, type: 'message', go: `#/inbox/${conversationId}` });
+    }
     return updated!;
   }
 
   async updateMetadata(ctx: Context, conversationId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const current = await this.store.get<Record<string, unknown>>('conversations', conversationId, ctx);
+    if (!current) throw errors.notFound('Conversation not found');
     const allowed: Record<string, unknown> = {};
-    for (const key of ['status', 'priority', 'category', 'unread']) {
-      if (patch[key] !== undefined) allowed[key] = patch[key];
+    if (patch.status !== undefined) {
+      if (!CONVERSATION_STATUSES.includes(String(patch.status))) throw errors.badRequest(`Status must be one of: ${CONVERSATION_STATUSES.join(', ')}`);
+      allowed.status = patch.status;
+      if (patch.status === 'Resolved') allowed.resolvedAt = new Date().toISOString();
     }
-    if (patch.mode === 'human' || patch.mode === 'ai') allowed.mode = patch.mode;
+    const priorityInput = patch.priority ?? patch.prio;
+    if (priorityInput !== undefined) {
+      const priority = normalisePriority(priorityInput);
+      if (!priority) throw errors.badRequest('Priority must be Low, Normal, High or Urgent');
+      allowed.priority = priority;
+    }
+    const categoryInput = patch.category ?? patch.cat;
+    if (categoryInput !== undefined) {
+      const category = String(categoryInput).trim();
+      if (!category || category.length > 60) throw errors.badRequest('Category must be between 1 and 60 characters');
+      allowed.category = category;
+    }
+    if (patch.unread !== undefined) allowed.unread = Boolean(patch.unread);
+    for (const key of ['subject', 'name']) {
+      if (patch[key] === undefined) continue;
+      const value = String(patch[key]).trim();
+      if (value.length > 120) throw errors.badRequest(`${key} can be at most 120 characters`);
+      allowed[key] = value;
+    }
+    if (patch.mode !== undefined) {
+      if (patch.mode !== 'human' && patch.mode !== 'ai') throw errors.badRequest('Mode must be human or ai');
+      if (patch.mode === 'ai' && current.mode !== 'ai') {
+        const agents = await this.store.list<Record<string, unknown>>('agents', (a) => a.enabled === true && (a.id === 'support' || a.id === 'sales'), ctx);
+        if (!agents.length) throw errors.conflict('Turn on the Customer Support or Sales agent before handing a conversation back to AI');
+      }
+      allowed.mode = patch.mode;
+    }
+    if (!Object.keys(allowed).length) throw errors.badRequest('Nothing to update');
     const record = await this.store.update('conversations', conversationId, allowed, ctx);
     if (!record) throw errors.notFound('Conversation not found');
+    if (allowed.mode && allowed.mode !== current.mode) {
+      const name = String((await this.store.get<Record<string, unknown>>('employees', ctx.employeeId, ctx))?.name || 'A team member');
+      await this.event(ctx, conversationId, allowed.mode === 'ai' ? `${name} handed the conversation back to the AI agent` : `${name} took over from the AI agent`);
+    }
+    if (allowed.status && allowed.status !== current.status) {
+      bus.emit('business-event', { type: 'conversation.status_changed', businessId: ctx.businessId, payload: { conversationId, status: allowed.status, channel: current.channel, category: current.category }, occurredAt: new Date().toISOString(), eventId: `conversation.status:${conversationId}:${Date.now()}` });
+    }
     await recordAudit(storeSafe(this.store), ctx, {
       actorId: ctx.employeeId,
       actorType: 'Employee',

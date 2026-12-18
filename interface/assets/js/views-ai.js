@@ -31,7 +31,7 @@
   function isAIRequester(row) {
     return /^ai/i.test(text(row && row.requesterType)) || /agent/i.test(text(row && row.requester));
   }
-  function whenValue(row) { return text(row && (row.when || row.at || row.createdAt || row.occurredAt), 'Not recorded'); }
+  function whenValue(row) { return UI.when(text(row && (row.when || row.at || row.createdAt || row.occurredAt), 'Not recorded')); }
   function agentName(row) {
     var id = row && (row.agentId || row.agent || row.requester);
     return nm(NX.byId(NX.agents, id), text(row && (row.agentName || row.agent || row.requester), 'Unknown agent'));
@@ -67,14 +67,25 @@
     'Channel': 'channel', 'Task status': 'status', 'Payment': 'verified'
   };
   var OPERATOR_KEYS = { 'is': 'equals', 'is not': 'notEquals', 'is above': 'greaterThan', 'is below': 'lessThan', 'contains': 'contains' };
-  var ACTION_KEYS = {
-    'Create a task': 'create_task', 'Create a task for account owner': 'create_task', 'Create a task: credit check': 'create_task',
-    'Assign conversation to Sales team': 'assign_conversation', 'Send notification to Business owner': 'notify',
-    'Notify department manager': 'notify', 'Update record field': 'notify',
-    'Prepare approval request for Department manager': 'notify', 'Send authorised message in original channel': 'notify',
-    'Trigger Sales Agent': 'trigger_agent', 'Trigger Inventory Agent: prepare purchase request': 'trigger_agent',
-    'Trigger Finance Assistant: prepare reminder': 'trigger_agent', 'Trigger Operations Assistant': 'trigger_agent'
+  /* Each action label maps to an engine action and who or what it applies to. */
+  var ACTION_SPECS = {
+    'Create a task': { type: 'create_task', target: 'assignee' },
+    'Create a task for account owner': { type: 'create_task', target: 'account_owner' },
+    'Create a task: credit check': { type: 'create_task', target: 'owner', taskTitle: 'Credit check' },
+    'Assign conversation to Sales team': { type: 'assign_conversation', department: 'd2' },
+    'Assign conversation to Customer support': { type: 'assign_conversation', department: 'd3' },
+    'Send notification to Business owner': { type: 'notify', target: 'owner' },
+    'Notify department manager': { type: 'notify', target: 'manager' },
+    'Set conversation priority to high': { type: 'update_record', collection: 'conversations', patch: { priority: 3 } },
+    'Prepare approval request for Department manager': { type: 'prepare_approval' },
+    'Send authorised message in original channel': { type: 'send_message' },
+    'Trigger Sales Agent': { type: 'trigger_agent', agentId: 'sales' },
+    'Trigger Inventory Agent: prepare purchase request': { type: 'trigger_agent', agentId: 'inventory' },
+    'Trigger Finance Assistant: prepare reminder': { type: 'trigger_agent', agentId: 'finance' },
+    'Trigger Operations Assistant': { type: 'trigger_agent', agentId: 'ops' }
   };
+  var ACTION_KEYS = {};
+  Object.keys(ACTION_SPECS).forEach(function (label) { ACTION_KEYS[label] = ACTION_SPECS[label].type; });
   var TOOL_KEYS = {
     'products.search': 'get_product_availability', 'inventory.check_availability': 'get_product_availability',
     'orders.get': 'get_order', 'customers.get': 'get_customer', 'inventory.list': 'list_low_stock',
@@ -95,18 +106,21 @@
       return { field: CONDITION_KEYS[c[0]] || String(c[0]).toLowerCase().replace(/\s+/g, '_'), operator: OPERATOR_KEYS[c[1]] || 'equals', value: c[2] };
     });
     var labels = arr(d.actions).filter(Boolean);
-    var actions = labels.map(function (label) {
-      var type = ACTION_KEYS[label] || 'notify';
-      var action = { type: type, title: label, who: (A.me && A.me.emp) || '' };
-      if (type === 'trigger_agent') action.agentId = agentIdFor(label);
-      if (type === 'create_task') { action.due = 'Today'; action.priority = 'Normal'; }
-      if (type === 'notify') { action.body = label; action.go = '#/automation'; }
+    var messages = d.messages || {};
+    var actions = arr(d.actions).map(function (label, i) {
+      if (!label) return null;
+      var spec = ACTION_SPECS[label] || { type: 'notify', target: 'owner' };
+      var action = Object.assign({ title: label }, JSON.parse(JSON.stringify(spec)));
+      if (action.type === 'trigger_agent' && !action.agentId) action.agentId = agentIdFor(label);
+      if (action.type === 'create_task') { action.dueInDays = 1; action.priority = 'Normal'; }
+      if (action.type === 'notify') action.go = '#/automation';
+      if (action.type === 'send_message') action.message = String(messages[i] || '').trim();
       return action;
-    });
+    }).filter(Boolean);
     return {
       name: d.name, label: d.name, trigger: d.trigger, conds: arr(d.conds).filter(function (c) { return c && c[0]; }),
       conditions: conditions, actions: actions, labels: labels, active: d.on !== false, on: d.on !== false,
-      approval: !!d.approval, runs: d.runs || 0, ok: d.ok || 0, last: d.last || 'Never'
+      approval: !!d.approval, triggerKey: TRIGGER_KEYS[d.trigger] || d.trigger
     };
   }
 
@@ -159,7 +173,7 @@
   var TRIGGERS = ['New customer created', 'New message received', 'New order created', 'Order status changed', 'Stock threshold reached', 'Invoice created', 'Payment status changed', 'Task deadline reached', 'Scheduled event: daily 08:00'];
   var COND_FIELDS = ['Customer category', 'Order value', 'Stock quantity', 'Employee assignment', 'Invoice status', 'Message category', 'Channel', 'Task status', 'Payment'];
   var OPS = ['is', 'is not', 'is above', 'is below', 'contains'];
-  var ACTIONS = ['Create a task', 'Assign conversation to Sales team', 'Send notification to Business owner', 'Notify department manager', 'Update record field', 'Prepare approval request for Department manager', 'Trigger Sales Agent', 'Trigger Inventory Agent: prepare purchase request', 'Trigger Finance Assistant: prepare reminder', 'Trigger Operations Assistant', 'Send authorised message in original channel', 'Create a task for account owner', 'Create a task: credit check'];
+  var ACTIONS = Object.keys(ACTION_SPECS);
 
   A.views.automation = function (r) {
     if (r.sub === 'w' || r.sub === 'new') return builder(r.sub === 'new' ? null : NX.byId(NX.workflows, r.id));
@@ -175,7 +189,7 @@
       }).join('') : UI.empty('No workflows yet', 'Workflows appear here once they are created.')) + '</ul></div>';
     } else {
       body = '<div class="card"><table class="t"><thead><tr><th>When</th><th>Workflow</th><th>Result</th><th>Duration</th><th>Details</th><th></th></tr></thead><tbody>' +
-        (arr(NX.executions).length ? arr(NX.executions).map(function (x) { return '<tr><td class="small muted nowrap">' + esc(x.when || '') + '</td><td class="strong">' + esc(nm(NX.byId(NX.workflows, x.wf), x.wf || 'Unknown')) + '</td><td>' + UI.status(x.result) + '</td><td class="num small">' + esc(x.dur || '') + '</td><td class="small">' + esc(x.detail || '') + '</td><td>' + (x.result === 'Failed' ? '<button class="btn sm" data-act="wf-retry" data-id="' + x.id + '">' + icon('refresh', 'i-s') + 'Retry now</button>' : '') + '</td></tr>'; }).join('') : '<tr><td colspan="6">' + UI.empty('No runs yet', 'Workflow executions appear here once a workflow runs.') + '</td></tr>') +
+        (arr(NX.executions).length ? arr(NX.executions).map(function (x) { return '<tr><td class="small muted nowrap">' + esc(UI.when(x.when || '')) + '</td><td class="strong">' + esc(nm(NX.byId(NX.workflows, x.wf), x.wf || 'Unknown')) + '</td><td>' + UI.status(x.result) + '</td><td class="num small">' + esc(x.dur || '') + '</td><td class="small">' + esc(x.detail || '') + '</td><td>' + (x.result === 'Failed' ? '<button class="btn sm" data-act="wf-retry" data-id="' + x.id + '">' + icon('refresh', 'i-s') + 'Retry now</button>' : '') + '</td></tr>'; }).join('') : '<tr><td colspan="6">' + UI.empty('No runs yet', 'Workflow executions appear here once a workflow runs.') + '</td></tr>') +
         '</tbody></table></div><p class="small faint mt-12">Failed runs retry automatically up to 3 times. Each event is processed once, even if a provider sends it twice.</p>';
     }
     return '<div class="page">' + A.head('Automation', 'Workflows run in the background when business events happen. Sensitive actions stop for approval.', '<a class="btn primary" href="#/automation/new">' + icon('plus', 'i-s') + 'New workflow</a>') +
@@ -184,7 +198,7 @@
 
   function builder(w) {
     var isNew = !w;
-    var draft = A.state.wfDraft && A.state.wfDraft.id === (w ? w.id : 'new') ? A.state.wfDraft : (A.state.wfDraft = w ? JSON.parse(JSON.stringify(w)) : { id: 'new', name: '', on: false, trigger: '', conds: [['Order value', 'is above', '']], actions: [''], approval: false, runs: 0, ok: 0, last: 'Never' });
+    var draft = A.state.wfDraft && A.state.wfDraft.id === (w ? w.id : 'new') ? A.state.wfDraft : (A.state.wfDraft = w ? JSON.parse(JSON.stringify(w)) : { id: 'new', name: '', on: true, trigger: '', conds: [['Order value', 'is above', '']], actions: [''], approval: false, runs: 0, ok: 0, last: 'Never' });
     var sel = function (opts, v, attrs) { return '<select class="input input-sm" ' + attrs + '><option value="">Choose</option>' + opts.map(function (o) { return '<option' + (o === v ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join('') + '</select>'; };
     return '<div class="page"><div class="page-head"><div><a href="#/automation" class="small row" style="gap:4px;margin-bottom:6px">' + icon('chevronLeft', 'i-s') + 'Automation</a><h1>' + (isNew ? 'New workflow' : esc(draft.name)) + '</h1></div>' +
       '<div class="actions"><button class="btn" data-act="wf-test">' + icon('play', 'i-s') + 'Test with sample data</button><button class="btn primary" data-act="wf-save">' + (isNew ? 'Create workflow' : 'Save changes') + '</button></div></div>' +
@@ -197,7 +211,12 @@
           '<button class="btn ghost sm" style="align-self:flex-start" data-act="wf-cond-add">' + icon('plus', 'i-s') + 'Add condition</button></div></section>' +
         '<div class="connector"></div>' +
         '<section class="step"><div class="step-head"><span class="step-kind then">Then</span><b>Do these in order</b></div><div class="step-body">' +
-          arr(draft.actions).map(function (a, i) { return '<div class="row"><span class="faint small num" style="width:18px">' + (i + 1) + '.</span><div class="field" style="flex:1">' + sel(ACTIONS, a, 'data-change="wf-action" data-i="' + i + '" aria-label="Action ' + (i + 1) + '"' + (i === 0 ? ' required' : '')) + '<span class="err">Choose at least one action.</span></div>' + (arr(draft.actions).length > 1 ? '<button class="icon-btn" data-act="wf-action-rm" data-i="' + i + '" aria-label="Remove action">' + icon('x', 'i-s') + '</button>' : '') + '</div>'; }).join('') +
+          arr(draft.actions).map(function (a, i) {
+            var needsText = ACTION_SPECS[a] && ACTION_SPECS[a].type === 'send_message';
+            return '<div class="row"><span class="faint small num" style="width:18px">' + (i + 1) + '.</span><div class="field" style="flex:1">' + sel(ACTIONS, a, 'data-change="wf-action" data-i="' + i + '" aria-label="Action ' + (i + 1) + '"' + (i === 0 ? ' required' : '')) + '<span class="err">Choose at least one action.</span>' +
+              (needsText ? '<textarea class="input mt-8" data-input="wf-message" data-i="' + i + '" placeholder="Message to send to the customer" aria-label="Message for action ' + (i + 1) + '">' + esc((draft.messages || {})[i] || '') + '</textarea>' : '') +
+              '</div>' + (arr(draft.actions).length > 1 ? '<button class="icon-btn" data-act="wf-action-rm" data-i="' + i + '" aria-label="Remove action">' + icon('x', 'i-s') + '</button>' : '') + '</div>';
+          }).join('') +
           '<button class="btn ghost sm" style="align-self:flex-start" data-act="wf-action-add">' + icon('plus', 'i-s') + 'Add action</button></div></section>' +
         '<section class="card mt-16"><div class="card-body stack" style="gap:12px">' +
           '<label class="check"><input type="checkbox" ' + (draft.approval ? 'checked' : '') + ' data-change="wf-approval"><span><b style="font-weight:600">Stop for approval before acting</b><br><span class="small muted">Required automatically for refunds, payments, permission changes and deletions.</span></span></label>' +
@@ -211,7 +230,8 @@
   A.actions['wf-cond'] = function (el) { var d = D(); if (!d) return; d.conds = arr(d.conds); var c = d.conds[+el.getAttribute('data-i')]; if (c) c[+el.getAttribute('data-k')] = el.value; };
   A.actions['wf-cond-add'] = function () { var d = D(); if (!d) return; d.conds = arr(d.conds); d.conds.push(['', 'is', '']); A.render(); };
   A.actions['wf-cond-rm'] = function (el) { var d = D(); if (!d) return; d.conds = arr(d.conds); d.conds.splice(+el.getAttribute('data-i'), 1); A.render(); };
-  A.actions['wf-action'] = function (el) { var d = D(); if (!d) return; d.actions = arr(d.actions); d.actions[+el.getAttribute('data-i')] = el.value; };
+  A.actions['wf-action'] = function (el) { var d = D(); if (!d) return; d.actions = arr(d.actions); d.actions[+el.getAttribute('data-i')] = el.value; A.render(); };
+  A.actions['wf-message'] = function (el) { var d = D(); if (!d) return; d.messages = d.messages || {}; d.messages[+el.getAttribute('data-i')] = el.value; };
   A.actions['wf-action-add'] = function () { var d = D(); if (!d) return; d.actions = arr(d.actions); d.actions.push(''); A.render(); };
   A.actions['wf-action-rm'] = function (el) { var d = D(); if (!d) return; d.actions = arr(d.actions); d.actions.splice(+el.getAttribute('data-i'), 1); A.render(); };
   A.actions['wf-approval'] = function (el) { var d = D(); if (d) d.approval = el.checked; };
@@ -232,8 +252,8 @@
       var failures = checks.filter(function (c) { return !c.passed; }).length;
       UI.modal({ title: 'Test run', foot: '<button class="btn primary" data-close>Done</button>', body: '<p class="muted" style="margin-bottom:12px">Evaluated by the workflow engine against sample data. Nothing was changed and no messages were sent.</p><ul class="timeline">' +
         '<li class="' + (result.matched ? 'good' : 'bad') + '"><div>Trigger: ' + esc(d.trigger || 'none chosen') + '</div><div class="when">' + (result.matched ? 'matched' : 'no match') + '</div></li>' +
-        '<li class="' + (failures ? 'bad' : 'good') + '"><div>' + checks.length + ' conditions checked, ' + (failures ? failures + ' not matched' : 'all true') + '</div><div class="when">—</div></li>' +
-        arr(result.actions).map(function (a) { return '<li class="' + (d.approval ? '' : 'good') + '"><div>' + esc(a.title || a.type || 'Action') + (d.approval ? ' (would wait for approval)' : ' (would run)') + '</div><div class="when">—</div></li>'; }).join('') + '</ul>' });
+        '<li class="' + (failures ? 'bad' : 'good') + '"><div>' + checks.length + ' conditions checked, ' + (failures ? failures + ' not matched' : 'all true') + '</div><div class="when"></div></li>' +
+        arr(result.actions).map(function (a) { return '<li class="' + (d.approval ? '' : 'good') + '"><div>' + esc(a.title || a.type || 'Action') + (d.approval ? ' (would wait for approval)' : ' (would run)') + '</div><div class="when"></div></li>'; }).join('') + '</ul>' });
     });
   };
   A.actions['wf-save'] = function () {
@@ -244,7 +264,8 @@
     root.querySelector('[data-change="wf-trigger"]').closest('.field').classList.toggle('has-err', !d.trigger);
     var a0 = root.querySelector('[data-change="wf-action"]'); if (a0) a0.closest('.field').classList.toggle('has-err', !d.actions.filter(Boolean).length);
     if (!String(d.name || '').trim() || !d.trigger || !d.actions.filter(Boolean).length) { var b = root.querySelector('.has-err .input'); if (b) b.focus(); return; }
-    d.conds = d.conds.filter(function (c) { return c && c[0]; }); d.actions = d.actions.filter(Boolean);
+    var missingMessage = d.actions.some(function (label, i) { return label && ACTION_SPECS[label] && ACTION_SPECS[label].type === 'send_message' && !String((d.messages || {})[i] || '').trim(); });
+    if (missingMessage) { UI.toast('Write the message for the "Send authorised message" action'); return; }
     var isNew = d.id === 'new';
     var payload = workflowPayload(d);
     delete payload.id;
@@ -305,7 +326,7 @@
         var risk = text(ap.risk);
         return '<article class="approval"><div class="row" style="gap:10px;align-items:flex-start"><span style="color:' + (isAI ? 'var(--ai)' : 'var(--text-2)') + ';margin-top:2px">' + icon(isAI ? 'sparkle' : 'user') + '</span><div style="flex:1;min-width:0"><div class="row wrap" style="gap:8px"><h3 style="font-size:14.5px">' + esc(text(ap.op || ap.action || ap.type, 'Requested action')) + '</h3>' + UI.status(text(ap.status, 'Not recorded')) + (risk ? '<span class="badge ' + (risk === 'High' ? 'bad' : risk === 'Medium' ? 'warn' : '') + '">' + esc(risk) + ' risk</span>' : '<span class="badge">Risk not stated</span>') + '</div>' +
           '<dl class="ap-grid"><dt>Requested by</dt><dd>' + (isAI ? '<span class="badge ai">' + esc(text(ap.requester, 'AI agent')) + '</span>' : esc(text(ap.requester, 'Unknown'))) + ', ' + esc(whenValue(ap)) + '</dd><dt>Affected record</dt><dd>' + esc(text(ap.record || ap.resource || ap.conversationId || ap.customerId, 'Not recorded')) + '</dd><dt>Reason</dt><dd>' + esc(text(ap.reason, 'No reason recorded.')) + '</dd>' +
-          (reviewer ? '<dt>Reviewed by</dt><dd>' + esc(reviewerName) + ', ' + esc(text(ap.decided || ap.decidedAt, 'Not recorded')) + '</dd><dt>Result</dt><dd>' + esc(text(ap.result || ap.decision, 'Not recorded')) + (ap.note ? '. ' + esc(ap.note) : '') + '</dd>' : '') + '<dt>Reference</dt><dd class="faint">' + esc(text(ap.id, 'Not recorded')) + '</dd></dl>' +
+          (reviewer ? '<dt>Reviewed by</dt><dd>' + esc(reviewerName) + ', ' + esc(UI.when(text(ap.decided || ap.decidedAt, 'Not recorded'))) + '</dd><dt>Result</dt><dd>' + esc(text(ap.result || ap.decision, 'Not recorded')) + (ap.note ? '. ' + esc(ap.note) : '') + '</dd>' : '') + '<dt>Reference</dt><dd class="faint">' + esc(text(ap.id, 'Not recorded')) + '</dd></dl>' +
           (ap.status === 'Pending' ? '<div class="row"><button class="btn primary sm" data-act="approve" data-id="' + esc(ap.id) + '">' + icon('check', 'i-s') + 'Approve</button><button class="btn sm" data-act="reject" data-id="' + esc(ap.id) + '">Reject</button>' + approvalLink(ap) + '</div>' : '') +
           '</div></div></article>';
       }).join('') : UI.empty('No approval requests', 'Actions that need a person will appear here.')) + '</div>';
@@ -360,7 +381,7 @@
           UI.field({ label: 'When the limit is reached', type: 'select', options: limitAction === 'Not configured' ? ['Not configured'] : [limitAction, 'Not configured'], value: limitAction, required: limitAction !== 'Not configured' }) +
         '</div></section>' +
         '<section class="card"><div class="card-head"><h2>Recent activity</h2><a class="small" href="#/agents/history">View all</a></div><div class="card-body"><ul class="timeline">' +
-          (recent.length ? recent.slice(0, 3).map(function (x) { return '<li class="' + (isAIRequester(x) ? 'ai' : 'good') + '"><div>' + esc(text(x.action || x.op || x.reason, 'Recorded activity')) + '</div><div class="when">' + esc(whenValue(x)) + '</div></li>'; }).join('') : '<li><div class="muted">No recent activity recorded.</div><div class="when">—</div></li>') + '</ul></div></section>' +
+          (recent.length ? recent.slice(0, 3).map(function (x) { return '<li class="' + (isAIRequester(x) ? 'ai' : 'good') + '"><div>' + esc(text(x.action || x.op || x.reason, 'Recorded activity')) + '</div><div class="when">' + esc(whenValue(x)) + '</div></li>'; }).join('') : '<li><div class="muted">No recent activity recorded.</div><div class="when"></div></li>') + '</ul></div></section>' +
       '</div></div></div>';
   }
   A.actions['agent-toggle'] = function (el) {
@@ -394,7 +415,7 @@
     var ap = NX.byId(NX.approvals, el.getAttribute('data-id'));
     if (!ap) return;
     if (ap.risk === 'High') {
-      UI.modal({ title: 'Approve ' + text(ap.kind || ap.type, 'request').toLowerCase() + '?', body: '<p>' + esc(text(ap.op || ap.action || ap.type, 'Requested action')) + '.</p><p class="muted mt-12">This will be queued for execution and recorded against your name.</p>', foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Approve and execute</button>',
+      UI.modal({ title: 'Approve ' + text(ap.kind || ap.type, 'request').toLowerCase() + '?', body: '<p>' + esc(text(ap.op || ap.action || ap.type, 'Requested action')) + '.</p><p class="muted mt-12">It is carried out as soon as you approve, and recorded against your name.</p>', foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Approve and execute</button>',
         onOk: function () { return decide(ap, true); } });
     } else { return decide(ap, true); }
   };
@@ -411,7 +432,7 @@
     var tab = r.sub || '';
     var range = A.state.anRange || '30d';
     var mult = range === '7d' ? 7 : range === '30d' ? 30 : range === 'q' ? 90 : 365;
-    var sales = arr(NX.sales30), prevSales = arr(NX.sales30prev);
+    var sales = mult > 30 ? arr(NX.sales90) : arr(NX.sales30), prevSales = mult > 30 ? arr(NX.sales90prev) : arr(NX.sales30prev);
     var salesSeries = sales.slice(-Math.min(sales.length, mult));
     var prevSeries = prevSales.slice(-Math.min(prevSales.length, salesSeries.length || mult));
     var convVolume = arr(NX.convVolume), aiHandled = arr(NX.aiHandled);
@@ -456,10 +477,10 @@
       var orderValues = orders.map(function (o) { return typeof NX.orderTotal === 'function' ? num(NX.orderTotal(o)) : 0; });
       var averageOrder = orderValues.length ? orderValues.reduce(function (a, b) { return a + b; }, 0) / orderValues.length : 0;
       var wholesale = customers.filter(function (c) { return /wholesale/i.test(text(c && (c.cat || c.category))); }).length;
-      var wholesaleShare = customers.length ? Math.round(wholesale / customers.length * 100) + '%' : '—';
+      var wholesaleShare = customers.length ? Math.round(wholesale / customers.length * 100) + '%' : 'None';
       var workflowRuns = total(workflows, 'runs') || executions.length;
       var succeeded = total(workflows, 'ok');
-      var successRate = workflowRuns ? Math.round(succeeded / workflowRuns * 1000) / 10 + '%' : '—';
+      var successRate = workflowRuns ? Math.round(succeeded / workflowRuns * 1000) / 10 + '%' : 'None';
       var aiActions = total(agents, 'runs') || arr(NX.agentExecutions).length;
       var escalated = total(agents, 'escal') || approvals.filter(isAIRequester).length;
       body = summary(parts.join(' '), [orders.length + ' orders', invoices.length + ' invoices', products.length + ' products', payments.length + ' payment records']) +
@@ -474,7 +495,7 @@
     } else if (tab === 'communication') {
       var convTotal = convSeries.reduce(function (a, b) { return a + num(b); }, 0);
       var aiTotal = aiSeries.reduce(function (a, b) { return a + num(b); }, 0);
-      var aiShare = convTotal ? Math.round(aiTotal / convTotal * 100) + '%' : '—';
+      var aiShare = convTotal ? Math.round(aiTotal / convTotal * 100) + '%' : 'None';
       var escalationCount = approvals.filter(isAIRequester).length;
       var channelKeys = Object.keys(NX.channels || {});
       conversations.forEach(function (c) { var key = text(c && (c.channel || c.ch)); if (key && channelKeys.indexOf(key) < 0) channelKeys.push(key); });
@@ -489,7 +510,7 @@
         var responded = rowsForChannel.filter(function (c) { return c && c.firstResponse; })[0];
         var resolved = rowsForChannel.filter(function (c) { return /resolved|closed/i.test(text(c && c.status)); }).length;
         var aiCount = rowsForChannel.filter(function (c) { return /agent|^ai/i.test(text(c && c.handler)); }).length;
-        return [channelName(key), rowsForChannel.length, responded ? text(responded.firstResponse) : '—', rowsForChannel.length ? Math.round(resolved / rowsForChannel.length * 100) + '%' : '—', rowsForChannel.length ? Math.round(aiCount / rowsForChannel.length * 100) + '%' : '—'];
+        return [channelName(key), rowsForChannel.length, responded ? text(responded.firstResponse) : 'None', rowsForChannel.length ? Math.round(resolved / rowsForChannel.length * 100) + '%' : 'None', rowsForChannel.length ? Math.round(aiCount / rowsForChannel.length * 100) + '%' : 'None'];
       });
       body = summary(convSeries.length ? 'Customers wrote ' + convTotal + ' times in the selected period. AI handled ' + aiTotal + ' of them (' + aiShare + ').' + (escalationCount ? ' ' + escalationCount + ' actions are waiting for human approval.' : '') : 'No conversation volume has been recorded yet.', [convTotal + ' conversations', channelKeys.length + ' channels', escalationCount + ' escalations']) +
         '<section class="card"><div class="card-head flat"><div><h2>Conversations per day</h2><div class="sub">' + convSeries.length + ' days</div></div>' + UI.legend(convLegend) + '</div><div class="card-body">' +
@@ -510,7 +531,7 @@
         }).join('') : '<tr><td colspan="6">' + UI.empty('No active employees', 'Team figures appear here once people are added.') + '</td></tr>') +
         '</tbody></table></section><p class="small faint mt-12">Figures count work recorded in Nexora. They are a starting point for conversations, not a ranking.</p>';
     }
-    return '<div class="page">' + A.head('Analytics', 'Calculated from records in this workspace that your role can see.', '<div class="seg" role="group" aria-label="Date range">' + [['7d', '7 days'], ['30d', '30 days'], ['q', 'Quarter'], ['y', 'Year']].map(function (o) { return '<button data-act="an-range" data-v="' + o[0] + '" aria-pressed="' + (range === o[0]) + '">' + o[1] + '</button>'; }).join('') + '</div><button class="btn" data-act="export">' + icon('download', 'i-s') + 'Export</button>') +
+    return '<div class="page">' + A.head('Analytics', 'Calculated from records in this workspace that your role can see.', '<div class="seg" role="group" aria-label="Date range">' + [['7d', '7 days'], ['30d', '30 days'], ['q', 'Quarter']].map(function (o) { return '<button data-act="an-range" data-v="' + o[0] + '" aria-pressed="' + (range === o[0]) + '">' + o[1] + '</button>'; }).join('') + '</div><button class="btn" data-act="export">' + icon('download', 'i-s') + 'Export</button>') +
       A.tabBar('analytics', [['', 'Business'], ['communication', 'Communication'], ['people', 'Team']], tab) + body + '</div>';
   };
   A.actions['an-range'] = function (el) { A.state.anRange = el.getAttribute('data-v'); A.render(); };

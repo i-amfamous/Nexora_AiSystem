@@ -11,6 +11,8 @@ import { StorageService } from './core/storage.js';
 import { assertProductionConfig, runtimeConfig } from './core/config.js';
 import { logger } from './core/logger.js';
 import { startBackupScheduler } from './core/backup.js';
+import { upgradeWorkspaces } from './core/upgrade.js';
+import { Scheduler } from './modules/scheduler.js';
 import { resolveToken } from './core/auth.js';
 import { ApiError } from './core/errors.js';
 import { Router, type ApiRequest, type ApiResponse } from './api/router.js';
@@ -27,6 +29,7 @@ export interface NexoraApp {
   router: Router;
   events: EventHub;
   queue: JobQueue;
+  scheduler: Scheduler;
   close(): Promise<void>;
 }
 
@@ -56,12 +59,14 @@ export async function createApp(options: AppOptions = {}): Promise<NexoraApp> {
     store = new FileStore(options.dataFile);
   }
   await store.init();
+  await upgradeWorkspaces(store);
   const events = new EventHub(store);
   const queue = config.queueDriver === 'redis' && !options.store
     ? new RedisJobQueue(store, String(process.env.REDIS_URL))
     : new JobQueue(store);
   const storage = new StorageService(store);
   const router = new Router(store, events, queue, storage);
+  const scheduler = new Scheduler(store, router.modules.finance, router.modules.workflow);
   const rateLimits = new Map<string, RateEntry>();
   const interfaceRoot = path.resolve(process.cwd(), 'interface');
   const stopBackups = config.production && options.autoStartQueue !== false ? startBackupScheduler() : () => undefined;
@@ -133,7 +138,10 @@ export async function createApp(options: AppOptions = {}): Promise<NexoraApp> {
   });
 
   events.attach(server);
-  if (options.autoStartQueue !== false) queue.start();
+  if (options.autoStartQueue !== false) {
+    queue.start();
+    scheduler.start();
+  }
 
   return {
     server,
@@ -141,8 +149,11 @@ export async function createApp(options: AppOptions = {}): Promise<NexoraApp> {
     router,
     events,
     queue,
+    scheduler,
     async close() {
       stopBackups();
+      scheduler.stop();
+      router.close();
       await queue.stop();
       events.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -169,12 +169,19 @@ test('system: generic CRUD succeeds for every creatable resource', async (t) => 
   const productId = data.products[0].id;
   const invoiceId = data.invoices[0].id;
 
+  const dueDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+  const openConversation = data.conversations.find((conversation) => conversation.status !== 'Resolved');
   const customBodies = {
     products: { sku: 'SYS-SWEEP-1', name: 'System sweep product', price: 100, cost: 60, stock: 5 },
     orders: { customer: customerId, items: [[productId, 1]], channel: 'webchat' },
-    invoices: { customer: customerId, total: 250, due: '2026-12-31' },
-    payments: { invoice: invoiceId, amount: 100, method: 'Bank transfer' },
-    expenses: { amount: 50, category: 'Other', description: 'System sweep expense' }
+    invoices: { customer: customerId, total: 250, due: dueDate },
+    payments: { invoice: invoiceId, amount: 100, method: 'Bank transfer', reference: 'System sweep slip' },
+    expenses: { amount: 50, category: 'Other', description: 'System sweep expense' },
+    employees: { email: `sweep.${Date.now()}@example.test`, role: 'sales', department: 'd2' },
+    'purchase-requests': { supplier: data.suppliers[0].id, items: 'Sweep item x 1', total: 100 },
+    'stock-movements': { productId, change: 1, reason: 'System sweep' },
+    messages: { conversationId: openConversation.id, text: 'System sweep message' },
+    tasks: { title: 'System sweep task' }
   };
 
   const created = [];
@@ -205,6 +212,10 @@ test('system: generic CRUD succeeds for every creatable resource', async (t) => 
   for (const item of created) {
     const config = RESOURCES[item.resource];
     if (!config.remove) continue;
+    if (item.resource === 'orders') {
+      const cancel = await api(env.base, `/orders/${item.id}/cancel`, { method: 'POST', token, body: { reason: 'System sweep clean-up' } });
+      assert.equal(cancel.status, 200, `cancel before delete failed: ${cancel.text}`);
+    }
     const removed = await api(env.base, `/${item.resource}/${item.id}`, { method: 'DELETE', token });
     assert.equal(removed.status, 200, `DELETE ${item.resource}/${item.id} failed: ${removed.text}`);
     const missing = await api(env.base, `/${item.resource}/${item.id}`, { token });

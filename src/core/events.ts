@@ -12,6 +12,8 @@ interface Client {
 }
 
 export const bus = new EventEmitter();
+// Several modules (and several app instances in tests) listen to business events.
+bus.setMaxListeners(100);
 
 export class EventHub {
   private wss: WebSocketServer | null = null;

@@ -53,7 +53,10 @@ export class JobQueue {
       maxAttempts: input.maxAttempts ?? 3,
       runAt: input.runAt || new Date().toISOString(),
       idempotencyKey: key || null,
-      lastError: null
+      lastError: null,
+      // Persist the tenant context so the worker can run the job for the same
+      // workspace after a restart. It holds identifiers only, never secrets.
+      ctx: input.ctx || ctx || null
     }, ctx);
     return job;
   }
@@ -79,7 +82,7 @@ export class JobQueue {
   }
 
   private async processStoreJob(job: Record<string, unknown>): Promise<void> {
-    const ctx = job.ctx as Context | undefined;
+    const ctx = (job.ctx || undefined) as Context | undefined;
     const jobId = String(job.id);
     const current = await this.store.get<Record<string, unknown>>('jobs', jobId, ctx);
     if (!current || current.status !== 'queued') return;

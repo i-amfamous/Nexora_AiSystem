@@ -7,6 +7,19 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   };
+  /* Show a stored timestamp (ISO or epoch) as "26 Nov 2026, 13:44" in local time.
+     Text that is not a timestamp, such as "Yesterday", is shown unchanged. */
+  UI.when = function (value) {
+    var text = String(value == null ? '' : value);
+    if (!text) return '';
+    var t = /^\d{13}$/.test(text) ? Number(text) : /^\d{10}$/.test(text) ? Number(text) * 1000 : (/^\d{4}-\d{2}-\d{2}/.test(text) ? Date.parse(text) : NaN);
+    if (isNaN(t)) return text;
+    var d = new Date(t);
+    var months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    var date = d.getDate() + ' ' + months[d.getMonth()] + ' ' + d.getFullYear();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return date;
+    return date + ', ' + ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+  };
   UI.money = function (n, opts) {
     opts = opts || {};
     var v = Number(n || 0);

@@ -40,6 +40,8 @@
   D.salesByChannel = [];
   D.convVolume = [];
   D.aiHandled = [];
+  D.sales90 = [];
+  D.sales90prev = [];
 
   // Lookup helpers stay available for bootstrap-populated collections.
   D.byId = function (list, id) {
@@ -54,6 +56,8 @@
   D.role = function (id) { return D.byId(D.roles, id); };
   D.supplier = function (id) { return D.byId(D.suppliers, id); };
   D.orderTotal = function (o) {
+    // The server calculates and stores the total when the order is created.
+    if (o && o.total !== undefined && o.total !== null && isFinite(Number(o.total))) return Number(o.total);
     var t = 0;
     var items = (o && Array.isArray(o.items)) ? o.items : [];
     items.forEach(function (it) {

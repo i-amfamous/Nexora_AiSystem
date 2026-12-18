@@ -79,6 +79,7 @@ export function openApiDocument(): Record<string, unknown> {
     '/api/v1/products': { post: op('Create a product', { permission: 'inventory:create', body: true }) },
     '/api/v1/products/{id}/adjust': { post: op('Adjust stock with movement history', { permission: 'inventory:adjust', body: true }) },
     '/api/v1/purchase-requests/{id}/approve': { post: op('Approve or reject a purchase request', { permission: 'purchaseRequests:approve', body: true }) },
+    '/api/v1/purchase-requests/{id}/receive': { post: op('Receive an approved purchase request into stock and release held orders', { permission: 'inventory:adjust', body: true }) },
     '/api/v1/invoices': { post: op('Create an invoice', { permission: 'finance:create', body: true }) },
     '/api/v1/invoices/{id}/reminder': { post: op('Send an invoice reminder through a channel adapter', { permission: 'finance:update', body: true }) },
     '/api/v1/payments': { post: op('Record a payment', { permission: 'finance:create', body: true }) },

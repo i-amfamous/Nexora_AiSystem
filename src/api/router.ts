@@ -14,8 +14,12 @@ import { TOOL_NAMES } from '../core/ai/tools.js';
 import { runtimeConfig } from '../core/config.js';
 import { RESOURCES, createRecord, getRecord, listRecords, parseQuery, removeRecord, updateRecord } from '../modules/records.js';
 import { CommunicationModule } from '../modules/communication.js';
-import { SalesModule, InventoryModule, FinanceModule } from '../modules/commerce.js';
-import { WorkflowModule } from '../modules/workflow.js';
+import { SalesModule, InventoryModule, FinanceModule, PurchasingModule } from '../modules/commerce.js';
+import { WorkflowModule, evaluateConditions } from '../modules/workflow.js';
+import { ApprovalsModule } from '../modules/approvals.js';
+import { AssistantModule } from '../modules/assistant.js';
+import { systemContext } from '../core/notify.js';
+import { AGENT_TOOL_MAP } from '../core/ai/tools.js';
 import { IntegrationModule } from '../modules/integrations.js';
 import { DataProtectionModule } from '../modules/data-protection.js';
 import { AnalyticsModule } from '../modules/analytics.js';
@@ -58,38 +62,6 @@ interface Route {
 
 const ok = (body: unknown, status = 200): ApiResponse => ({ status, body });
 
-interface ConditionResult {
-  field: string;
-  operator: string;
-  expected: unknown;
-  actual: unknown;
-  passed: boolean;
-}
-
-/** Mirrors the workflow engine's condition operators without queueing or applying actions. */
-function evaluateWorkflowConditions(conditions: Record<string, unknown>[], payload: Record<string, unknown>): ConditionResult[] {
-  return conditions.map((condition) => {
-    const field = String(condition.field || '');
-    const operator = String(condition.operator || 'equals');
-    const expected = condition.value !== undefined ? condition.value : condition.expected;
-    const actual = payload[field];
-    let passed: boolean;
-    if (operator === 'equals') passed = String(actual) === String(expected);
-    else if (operator === 'notEquals') passed = String(actual) !== String(expected);
-    else if (operator === 'greaterThan') passed = Number(actual) > Number(expected);
-    else if (operator === 'lessThan') passed = Number(actual) < Number(expected);
-    else if (operator === 'contains') passed = String(actual || '').includes(String(expected));
-    else passed = true;
-    return {
-      field,
-      operator,
-      expected: expected === undefined ? null : expected,
-      actual: actual === undefined ? null : actual,
-      passed
-    };
-  });
-}
-
 const DEFAULT_NOTIFICATION_PREFERENCES: Record<string, boolean> = {
   inApp: true,
   desktop: true,
@@ -118,6 +90,9 @@ export class Router {
     sales: SalesModule;
     inventory: InventoryModule;
     finance: FinanceModule;
+    purchasing: PurchasingModule;
+    approvals: ApprovalsModule;
+    assistant: AssistantModule;
     workflow: WorkflowModule;
     integrations: IntegrationModule;
     dataProtection: DataProtectionModule;
@@ -133,13 +108,37 @@ export class Router {
     storage: StorageService
   ) {
     const ai = new AIOrchestrator(store);
+    const inventory = new InventoryModule(store);
+    const sales = new SalesModule(store, inventory);
+    const finance = new FinanceModule(store, sales);
+    const purchasing = new PurchasingModule(store, inventory, sales);
+    const communication = new CommunicationModule(store, queue, storage);
+    const approvals = new ApprovalsModule(store);
+    const workflow = new WorkflowModule(store, queue, ai);
+    workflow.useCommunication(communication);
+    ai.useServices({
+      createDraftOrder: (ctx, input, agentId) => sales.createOrder(ctx, input, { draft: true, agentId }),
+      confirmOrder: (ctx, orderId) => sales.updateStatus(ctx, orderId, 'Confirmed'),
+      cancelOrder: (ctx, orderId, reason) => sales.updateStatus(ctx, orderId, 'Cancelled', reason),
+      createPurchaseRequest: (ctx, input, agentId, agentName) => purchasing.create(ctx, input, { agentId, agentName }),
+      decidePurchaseRequest: (ctx, id, approved, note) => purchasing.decide(ctx, id, approved, note),
+      recordRefund: (ctx, input, approvalId) => finance.recordRefund(ctx, input, approvalId)
+    });
+    // Every approval type is carried out by the module that owns the action.
+    approvals.register('AI action', (ctx, approval, decision, note) => ai.applyApproval(ctx, approval, decision, note));
+    approvals.register('Workflow action', (ctx, approval, decision) => workflow.applyApproval(ctx, approval, decision));
+    approvals.register('Workflow review', async (_ctx, _approval, decision) => decision === 'approve' ? 'Reviewed and approved' : 'Reviewed and rejected');
+    approvals.register('Expense', (ctx, approval, decision) => finance.decideExpense(ctx, String(approval.resource), decision === 'approve'));
     this.modules = {
       ai,
-      communication: new CommunicationModule(store, queue, storage),
-      sales: new SalesModule(store),
-      inventory: new InventoryModule(store),
-      finance: new FinanceModule(store),
-      workflow: new WorkflowModule(store, queue, ai),
+      communication,
+      sales,
+      inventory,
+      finance,
+      purchasing,
+      approvals,
+      assistant: new AssistantModule(store, ai, communication),
+      workflow,
       integrations: new IntegrationModule(store, queue),
       dataProtection: new DataProtectionModule(store),
       analytics: new AnalyticsModule(store, ai),
@@ -148,6 +147,12 @@ export class Router {
     };
     this.registerRoutes();
     this.registerQueueHandlers();
+  }
+
+  /** Detach event listeners so a closed app stops reacting to business events. */
+  close(): void {
+    this.modules.workflow.dispose();
+    this.modules.assistant.dispose();
   }
 
   private add(method: string, pattern: string, handler: Route['handler'], options: RouteOptions = {}): void {
@@ -199,9 +204,16 @@ export class Router {
       const conversationId = String(payload.conversationId || '');
       const messageId = String(payload.messageId || '');
       if (!ctx) throw new Error('Delivery job requires tenant context');
-      const adapter = getAdapter(String(payload.channel || 'webchat'));
-      const result = await adapter.send({ to: String(payload.to || ''), text: String(payload.text || '') });
-      await this.store.update('messages', messageId, { status: 'Sent', deliveryStatus: result.status, externalId: result.providerMessageId }, ctx);
+      const channel = String(payload.channel || 'webchat');
+      if (!(await this.modules.communication.channelReady(ctx, channel))) {
+        await this.store.update('messages', messageId, { status: 'Waiting for channel', deliveryStatus: 'channel_disconnected' }, ctx);
+        return;
+      }
+      const to = String(payload.to || '');
+      if (!to) throw new Error('The customer has no address for this channel');
+      const adapter = getAdapter(channel);
+      const result = await adapter.send({ to, text: String(payload.text || '') });
+      await this.store.update('messages', messageId, { status: result.status === 'queued' ? 'Queued' : 'Sent', deliveryStatus: result.status, externalId: result.providerMessageId }, ctx);
       await this.store.update('conversations', conversationId, { last: 'Just now' }, ctx);
     });
   }
@@ -284,7 +296,14 @@ export class Router {
     this.add('GET', `${p}/businesses`, async (req) => ok({ data: await this.store.list('businesses', undefined, req.ctx!) }), { permission: 'business:read' });
     this.add('GET', `${p}/businesses/current`, async (req) => ok(await this.store.get('businesses', req.ctx!.businessId, req.ctx!)), { permission: 'business:read' });
     this.add('PATCH', `${p}/businesses/current`, async (req) => {
-      const patch = this.pick(req.body, ['name', 'short', 'email', 'phone', 'address', 'region', 'country', 'currency', 'timezone', 'industry', 'plan', 'tin', 'registrationNumber']);
+      const patch = this.pick(req.body, ['name', 'short', 'email', 'phone', 'address', 'region', 'country', 'currency', 'timezone', 'industry', 'tin', 'registrationNumber', 'expenseApprovalThreshold']);
+      if (patch.name !== undefined && !String(patch.name).trim()) throw errors.badRequest('Business name is required');
+      if (patch.email !== undefined && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(patch.email))) throw errors.badRequest('Enter a valid email address');
+      if (patch.expenseApprovalThreshold !== undefined) {
+        const threshold = Number(patch.expenseApprovalThreshold);
+        if (!Number.isFinite(threshold) || threshold < 0) throw errors.badRequest('The expense approval threshold must be zero or more');
+        patch.expenseApprovalThreshold = threshold;
+      }
       const business = await this.store.update('businesses', req.ctx!.businessId, patch, req.ctx!);
       await recordAudit(this.store, req.ctx!, { actorId: req.ctx!.employeeId, actorType: 'Employee', action: 'Updated business profile', resource: req.ctx!.businessId, result: 'Success', meta: { fields: Object.keys(patch) } });
       await this.broadcast(req.ctx!, 'business.updated', { business });
@@ -311,6 +330,8 @@ export class Router {
     this.add('GET', `${p}/roles/:id/permissions`, async (_req, params) => ok({ data: await this.store.list('rolePermissions', (record) => record.role === params.id, _req.ctx) }), { permission: 'roles:read' });
     this.add('PUT', `${p}/roles/:id/permissions`, async (req, params) => {
       const permissions = (req.body.permissions || {}) as Record<string, boolean>;
+      if (params.id === 'owner') throw errors.forbidden('The business owner always keeps every permission');
+      if (!(await this.store.get('roles', params.id, req.ctx!))) throw errors.notFound('Role not found');
       for (const [permission, enabled] of Object.entries(permissions)) {
         if (!PERMISSIONS.includes(permission as Permission)) continue;
         const existing = await this.store.find<Record<string, unknown>>('rolePermissions', (record) => record.role === params.id && record.permission === permission, req.ctx);
@@ -323,7 +344,7 @@ export class Router {
 
     /* Communication */
     this.add('POST', `${p}/conversations/:id/reply`, async (req, params) => {
-      const message = await this.modules.communication.reply(req.ctx!, params.id, String(req.body.text || ''));
+      const message = await this.modules.communication.reply(req.ctx!, params.id, String(req.body.text || ''), undefined, { template: req.body.template ? String(req.body.template) : undefined });
       await this.broadcast(req.ctx!, 'message.created', { conversationId: params.id, message }, 'inbox:read');
       return ok(message, 201);
     }, { permission: 'inbox:respond', idempotent: true });
@@ -370,8 +391,7 @@ export class Router {
       if (businessId) {
         const business = await this.store.get('businesses', businessId);
         if (!business) throw errors.notFound('Workspace not found');
-        const owner = (await this.store.list('employees')).find((employee) => employee.businessId === businessId && employee.role === 'owner');
-        if (owner) ctx = { userId: `u_${owner.id}`, employeeId: String(owner.id), businessId, role: 'owner', sessionId: `webhook_${provider}`, ip: req.ip, userAgent: 'Provider webhook' };
+        ctx = await systemContext(this.store, businessId, `webhook ${provider}`);
       }
       if (provider === 'paystack' || provider === 'hubtel' || String(body.event || '').includes('payment')) {
         if (!ctx) throw errors.badRequest('Webhook must include businessId for payment events');
@@ -387,6 +407,15 @@ export class Router {
         return ok({ received: true, payment });
       }
       if (!ctx) throw errors.badRequest('Webhook must include businessId');
+      // Delivery receipts update the message they refer to (FR-04.11).
+      if (body.event === 'status' || body.type === 'status' || body.statusUpdate === true) {
+        const externalId = String(body.messageId || body.externalId || body.id || '');
+        const status = String(body.status || '').toLowerCase();
+        if (!externalId || !status) throw errors.badRequest('Status events need messageId and status');
+        const updated = await this.modules.communication.deliveryStatus(ctx, provider, externalId, status);
+        await this.broadcast(ctx, 'conversation.updated', { externalId, status }, 'inbox:read');
+        return ok({ received: true, updated: updated.length });
+      }
       const inbound = getAdapter(provider).normalize(body);
       const message = await this.modules.communication.ingest(ctx, inbound, verification.eventId);
       await this.broadcast(ctx, 'message.received', { message }, 'inbox:read');
@@ -430,27 +459,52 @@ export class Router {
       return ok(order, 201);
     }, { permission: 'orders:create', idempotent: true });
     this.add('POST', `${p}/orders/:id/status`, async (req, params) => {
-      const order = await this.modules.sales.updateStatus(req.ctx!, params.id, String(req.body.status || ''));
+      const status = String(req.body.status || '');
+      if (status === 'Cancelled') throw errors.badRequest('Use the cancel action to cancel an order');
+      const order = await this.modules.sales.updateStatus(req.ctx!, params.id, status, String(req.body.reason || ''));
       await this.broadcast(req.ctx!, 'order.updated', { order }, 'orders:read');
       return ok(order);
     }, { permission: 'orders:update' });
-    this.add('POST', `${p}/orders/:id/cancel`, async (req, params) => ok(await this.modules.sales.updateStatus(req.ctx!, params.id, 'Cancelled')), { permission: 'orders:cancel' });
+    this.add('POST', `${p}/orders/:id/cancel`, async (req, params) => {
+      const order = await this.modules.sales.updateStatus(req.ctx!, params.id, 'Cancelled', String(req.body.reason || ''));
+      await this.broadcast(req.ctx!, 'order.updated', { order }, 'orders:read');
+      return ok(order);
+    }, { permission: 'orders:cancel' });
     this.add('POST', `${p}/products`, async (req) => {
       const product = await this.modules.inventory.createProduct(req.ctx!, req.body);
       await this.broadcast(req.ctx!, 'product.created', { product }, 'inventory:read');
       return ok(product, 201);
     }, { permission: 'inventory:create', idempotent: true });
     this.add('POST', `${p}/products/:id/adjust`, async (req, params) => {
-      const product = await this.modules.inventory.adjust(req.ctx!, params.id, Number(req.body.delta || 0), String(req.body.reason || 'Manual adjustment'));
-      await this.broadcast(req.ctx!, 'inventory.updated', { product }, 'inventory:read');
-      return ok(product);
+      const delta = Number(req.body.delta || 0);
+      const product = await this.modules.inventory.adjust(req.ctx!, params.id, delta, String(req.body.reason || req.body.reference || ''), req.body.type ? String(req.body.type) : undefined);
+      const released = delta > 0 ? await this.modules.sales.releaseHeldOrders(req.ctx!, params.id) : [];
+      await this.broadcast(req.ctx!, 'inventory.updated', { product, released }, 'inventory:read');
+      return ok({ ...product, releasedOrders: released });
     }, { permission: 'inventory:adjust', idempotent: true });
+    this.add('POST', `${p}/purchase-requests`, async (req) => {
+      const request = await this.modules.purchasing.create(req.ctx!, req.body);
+      await this.broadcast(req.ctx!, 'purchase-requests.created', { request }, 'purchaseRequests:read');
+      return ok(request, 201);
+    }, { permission: 'purchaseRequests:create', idempotent: true });
     this.add('POST', `${p}/purchase-requests/:id/approve`, async (req, params) => {
-      const request = await this.store.update('purchaseRequests', params.id, { status: req.body.approved === false ? 'Rejected' : 'Approved', reviewedBy: req.ctx!.employeeId }, req.ctx!);
-      if (!request) throw errors.notFound('Purchase request not found');
-      await recordAudit(this.store, req.ctx!, { actorId: req.ctx!.employeeId, actorType: 'Employee', action: 'Decided purchase request', resource: params.id, result: String(request.status) as 'Success' | 'Denied' | 'Failed' | 'Awaiting approval' });
+      const request = await this.modules.purchasing.decide(req.ctx!, params.id, req.body.approved !== false, String(req.body.note || req.body.reason || ''));
+      await this.broadcast(req.ctx!, 'purchase-requests.updated', { request }, 'purchaseRequests:read');
       return ok(request);
     }, { permission: 'purchaseRequests:approve' });
+    this.add('POST', `${p}/purchase-requests/:id/receive`, async (req, params) => {
+      const request = await this.modules.purchasing.receive(req.ctx!, params.id, req.body);
+      await this.broadcast(req.ctx!, 'inventory.updated', { request }, 'inventory:read');
+      return ok(request);
+    }, { permission: 'inventory:adjust', idempotent: true });
+    this.add('POST', `${p}/stock-movements`, async (req) => {
+      const productId = String(req.body.productId || req.body.product || '');
+      const delta = Number(req.body.change ?? req.body.delta ?? req.body.qty ?? 0);
+      const { product, movement } = await this.modules.inventory.adjustWithMovement(req.ctx!, productId, delta, String(req.body.reason || req.body.reference || req.body.ref || ''), req.body.type ? String(req.body.type) : undefined);
+      const released = delta > 0 ? await this.modules.sales.releaseHeldOrders(req.ctx!, productId) : [];
+      await this.broadcast(req.ctx!, 'inventory.updated', { product, released }, 'inventory:read');
+      return ok({ ...movement, releasedOrders: released }, 201);
+    }, { permission: 'inventory:adjust', idempotent: true });
     this.add('POST', `${p}/invoices`, async (req) => {
       const invoice = await this.modules.finance.createInvoice(req.ctx!, req.body);
       await this.broadcast(req.ctx!, 'invoice.created', { invoice }, 'finance:read');
@@ -467,10 +521,8 @@ export class Router {
     this.add('POST', `${p}/payments/:id/verify`, async (req, params) => {
       const provider = String(req.body.provider || '');
       if (!provider) throw errors.badRequest('A trusted payment provider is required');
-      const payment = await this.store.get<Record<string, unknown>>('payments', params.id, req.ctx!);
-      if (!payment) throw errors.notFound('Payment not found');
-      const updated = await this.store.update('payments', params.id, { status: 'Verified', verifiedBy: provider, verifiedAt: new Date().toISOString() }, req.ctx!);
-      await recordAudit(this.store, req.ctx!, { actorId: provider, actorType: 'Integration', action: 'Verified payment', resource: params.id, result: 'Success' });
+      const updated = await this.modules.finance.verifyPayment(req.ctx!, params.id, provider, String(req.body.reference || req.body.providerReference || ''));
+      await this.broadcast(req.ctx!, 'payments.updated', { payment: updated }, 'finance:read');
       return ok(updated);
     }, { permission: 'finance:verify' });
     this.add('POST', `${p}/expenses`, async (req) => ok(await this.modules.finance.createExpense(req.ctx!, req.body), 201), { permission: 'finance:create', idempotent: true });
@@ -482,7 +534,7 @@ export class Router {
       const conditions = Array.isArray(req.body.conditions) ? req.body.conditions as Record<string, unknown>[] : [];
       const actions = Array.isArray(req.body.actions) ? req.body.actions as Record<string, unknown>[] : [];
       const payload = (req.body.payload && typeof req.body.payload === 'object' ? req.body.payload : {}) as Record<string, unknown>;
-      const results = evaluateWorkflowConditions(conditions, payload);
+      const results = evaluateConditions(conditions, payload);
       const matched = results.every((result) => result.passed);
       return ok({ matched, results, actions, wouldEnqueue: matched && workflow.active !== false && workflow.on !== false });
     }, { permission: 'workflows:execute' });
@@ -505,10 +557,13 @@ export class Router {
     this.add('POST', `${p}/workflows/:id/retry/:executionId`, async (req, params) => {
       const execution = await this.store.get<Record<string, unknown>>('workflowExecutions', params.executionId, req.ctx!);
       if (!execution) throw errors.notFound('Workflow execution not found');
+      if (execution.workflowId && execution.workflowId !== params.id) throw errors.badRequest('That execution belongs to a different workflow');
+      if (execution.result !== 'Failed') throw errors.conflict('Only failed executions can be retried');
+      if (execution.retried) throw errors.conflict('This execution has already been retried');
       const job = await this.queue.enqueue(req.ctx!, {
         type: 'execute_workflow',
         ctx: req.ctx,
-        payload: { businessId: req.ctx!.businessId, workflowId: params.id, eventType: String(execution.trigger || 'retry'), event: {}, retryOf: params.executionId },
+        payload: { businessId: req.ctx!.businessId, workflowId: params.id, eventType: String(execution.trigger || 'retry'), event: execution.event || {}, retryOf: params.executionId },
         idempotencyKey: `workflow-retry:${params.executionId}:${Date.now()}`
       });
       await this.store.update('workflowExecutions', params.executionId, { retried: true }, req.ctx!);
@@ -535,23 +590,39 @@ export class Router {
       return ok(updated);
     }, { permission: 'agents:configure' });
     this.add('PUT', `${p}/agents/:id/tools/:tool`, async (req, params) => {
-      if (!TOOL_NAMES.includes(params.tool)) throw errors.badRequest('Unknown tool');
-      const permission = await this.store.find<Record<string, unknown>>('agentPermissions', (record) => record.agentId === params.id && record.tool === params.tool, req.ctx!);
-      if (!permission) throw errors.notFound('Tool permission not found');
-      const updated = await this.store.update('agentPermissions', String(permission.id), { enabled: Boolean(req.body.enabled) }, req.ctx!);
+      if (!TOOL_NAMES.includes(params.tool) && !AGENT_TOOL_MAP[params.tool]) throw errors.badRequest('Unknown tool');
+      const tool = TOOL_NAMES.includes(params.tool) ? params.tool : AGENT_TOOL_MAP[params.tool] || params.tool;
+      const permissions = await this.store.list<Record<string, unknown>>('agentPermissions', (record) => record.agentId === params.id && (record.tool === tool || record.legacyTool === params.tool), req.ctx!);
+      if (!permissions.length) throw errors.notFound('Tool permission not found');
+      let updated: Record<string, unknown> | null = null;
+      for (const permission of permissions) updated = await this.store.update('agentPermissions', String(permission.id), { enabled: Boolean(req.body.enabled) }, req.ctx!);
       await recordAudit(this.store, req.ctx!, { actorId: req.ctx!.employeeId, actorType: 'Employee', action: 'Changed agent tool permission', resource: `${params.id}:${params.tool}`, result: 'Success' });
       return ok(updated);
     }, { permission: 'agents:configure' });
     this.add('POST', `${p}/approvals/:id/decide`, async (req, params) => {
       const decision = String(req.body.decision || '') === 'reject' ? 'reject' : 'approve';
-      const approval = await this.modules.ai.decide(req.ctx!, params.id, decision, req.body.note ? String(req.body.note) : undefined);
+      const approval = await this.modules.approvals.decide(req.ctx!, params.id, decision, req.body.note ? String(req.body.note) : '');
       await this.broadcast(req.ctx!, 'approval.decided', { approval }, 'agents:approve');
       return ok(approval);
     }, { permission: 'agents:approve', idempotent: true });
 
     /* Integrations, notifications, analytics, audit and data protection */
-    this.add('POST', `${p}/integrations/:id/connect`, async (req, params) => ok(await this.modules.integrations.connect(req.ctx!, params.id, req.body)), { permission: 'integrations:connect' });
-    this.add('POST', `${p}/integrations/:id/disconnect`, async (req, params) => ok(await this.modules.integrations.disconnect(req.ctx!, params.id)), { permission: 'integrations:disconnect' });
+    this.add('POST', `${p}/integrations/:id/connect`, async (req, params) => {
+      const integration = await this.modules.integrations.connect(req.ctx!, params.id, req.body);
+      if (integration.cat === 'Communication') {
+        await this.store.update('communicationChannels', params.id, { status: 'connected' }, req.ctx!);
+        // Messages written while the channel was down are sent now.
+        await this.modules.communication.flushChannel(req.ctx!, params.id);
+      }
+      await this.broadcast(req.ctx!, 'integrations.updated', { integration }, 'integrations:read');
+      return ok(integration);
+    }, { permission: 'integrations:connect' });
+    this.add('POST', `${p}/integrations/:id/disconnect`, async (req, params) => {
+      const integration = await this.modules.integrations.disconnect(req.ctx!, params.id);
+      if (integration.cat === 'Communication') await this.store.update('communicationChannels', params.id, { status: 'off' }, req.ctx!);
+      await this.broadcast(req.ctx!, 'integrations.updated', { integration }, 'integrations:read');
+      return ok(integration);
+    }, { permission: 'integrations:disconnect' });
     this.add('POST', `${p}/integrations/:id/sync`, async (req, params) => ok(await this.modules.integrations.syncNow(req.ctx!, params.id), 202), { permission: 'integrations:connect' });
     this.add('GET', `${p}/integrations/:id/status`, async (req, params) => ok(await this.modules.integrations.status(req.ctx!, params.id)), { permission: 'integrations:read' });
     this.add('GET', `${p}/notifications/preferences`, async (req) => ok(await notificationPreferences(req.ctx!)), { permission: 'notifications:read' });
@@ -629,6 +700,20 @@ export class Router {
     this.add('GET', `${p}/jobs`, async (req) => ok({ data: await this.store.list('jobs', undefined, req.ctx!) }), { permission: 'workflows:read' });
     this.add('POST', `${p}/jobs/:id/retry`, async (req, params) => ok(await this.queue.retry(req.ctx!, params.id)), { permission: 'workflows:execute' });
 
+    /* Creation routes that must go through their module rather than generic CRUD */
+    this.add('POST', `${p}/employees`, async (req) => {
+      const employee = await inviteEmployee(this.store, req.ctx!, req.body);
+      await this.broadcast(req.ctx!, 'employee.invited', { employee }, 'employees:read');
+      return ok(employee, 201);
+    }, { permission: 'employees:invite', idempotent: true });
+    this.add('POST', `${p}/messages`, async (req) => {
+      const conversationId = String(req.body.conversationId || '');
+      if (!conversationId) throw errors.badRequest('Choose the conversation to reply in');
+      const message = await this.modules.communication.reply(req.ctx!, conversationId, String(req.body.text || ''), undefined, { template: req.body.template ? String(req.body.template) : undefined });
+      await this.broadcast(req.ctx!, 'message.created', { conversationId, message }, 'inbox:read');
+      return ok(message, 201);
+    }, { permission: 'inbox:respond', idempotent: true });
+
     /* Generic resource CRUD with tenant scoping, pagination, filtering and sorting */
     for (const [resource, config] of Object.entries(RESOURCES)) {
       this.add('GET', `${p}/${resource}`, async (req) => {
@@ -667,25 +752,45 @@ export class Router {
   }
 
   private async bootstrap(ctx: Context): Promise<Record<string, unknown>> {
-    const list = async (collection: Parameters<Store['list']>[0]) => this.store.list<Record<string, unknown>>(collection, undefined, ctx);
-    const [business, departments, roles, employees, channels, customers, products, suppliers, movements, purchaseRequests, orders, leads, invoices, payments, expenses, tasks, conversations, messages, attachments, agents, agentPermissions, approvals, workflows, executions, integrations, notifications, auditLogs, sessions, metrics, conversationNotes, customerNotes, workflowTriggers] = await Promise.all([
+    // Only send what the signed-in role may read. Hiding a page in the UI is not
+    // a security boundary, so every collection is filtered here as well.
+    const granted = new Set<string>();
+    for (const permission of PERMISSIONS) if (await hasPermission(ctx, permission, this.store)) granted.add(permission);
+    const can = (permission: Permission) => granted.has(permission);
+    const list = async (collection: Parameters<Store['list']>[0], permission?: Permission) =>
+      (!permission || can(permission)) ? this.store.list<Record<string, unknown>>(collection, undefined, ctx) : [];
+
+    const [business, departments, roles, employees, channels, customers, products, suppliers, movements, purchaseRequests, orders, leads, invoices, payments, expenses, tasks, conversations, messages, attachments, agents, agentPermissions, approvals, workflows, executions, integrations, notifications, auditLogs, sessions, conversationNotes, customerNotes, workflowTriggers] = await Promise.all([
       this.store.get<Record<string, unknown>>('businesses', ctx.businessId, ctx),
-      list('departments'), list('roles'), list('employees'), list('communicationChannels'), list('customers'), list('products'), list('suppliers'), list('stockMovements'), list('purchaseRequests'), list('orders'), list('leads'), list('invoices'), list('payments'), list('expenses'), list('tasks'), list('conversations'), list('messages'), list('messageAttachments'), list('agents'), list('agentPermissions'), list('approvals'), list('workflows'), list('workflowExecutions'), list('integrations'), list('notifications'), list('auditLogs'), list('sessions'), list('metrics'), list('conversationNotes'), list('customerNotes'), list('workflowTriggers')
+      list('departments'), list('roles'), list('employees'), list('communicationChannels'),
+      list('customers', 'customers:read'), list('products', 'inventory:read'), list('suppliers', 'suppliers:read'),
+      list('stockMovements', 'inventory:read'), list('purchaseRequests', 'purchaseRequests:read'), list('orders', 'orders:read'),
+      list('leads', 'sales:read'), list('invoices', 'finance:read'), list('payments', 'finance:read'), list('expenses', 'finance:read'),
+      list('tasks', 'tasks:read'), list('conversations', 'inbox:read'), list('messages', 'inbox:read'), list('messageAttachments', 'inbox:read'),
+      list('agents', 'agents:read'), list('agentPermissions', 'agents:read'), list('approvals', 'agents:read'),
+      list('workflows', 'workflows:read'), list('workflowExecutions', 'workflows:read'), list('integrations', 'integrations:read'),
+      list('notifications'), list('auditLogs', 'audit:read'), list('sessions'), list('conversationNotes', 'inbox:read'),
+      list('customerNotes', 'customers:read'), list('workflowTriggers', 'workflows:read')
     ]);
+    const employeeName = (id: unknown) => String(employees.find((employee) => employee.id === id)?.name || id || '');
+    const agentName = (id: unknown) => String(agents.find((agent) => agent.id === id)?.name || id || '');
+    const series = can('analytics:read') ? await this.modules.analytics.series(ctx, 30) : null;
+    const quarter = can('analytics:read') ? await this.modules.analytics.series(ctx, 90) : null;
 
     const messageMap = new Map<string, Record<string, unknown>[]>();
-    for (const message of messages) {
+    for (const message of messages.slice().sort((a, b) => String(a.at || a.createdAt).localeCompare(String(b.at || b.createdAt)))) {
       const key = String(message.conversationId || '');
       const listForConversation = messageMap.get(key) || [];
       const attached = attachments.filter((attachment) => attachment.messageId === message.id).map((attachment) => attachment.name);
+      const sentBy = String(message.sentBy || '');
       listForConversation.push({
         id: message.id,
         dir: message.dir || message.direction,
         text: message.text,
         at: message.at,
         status: message.status,
-        ai: Boolean(message.sentBy && String(message.sentBy).startsWith('agent:')),
-        by: message.sentBy,
+        ai: sentBy.startsWith('agent:'),
+        by: sentBy.startsWith('agent:') ? agentName(sentBy.slice(6)) : sentBy,
         attach: attached[0]
       });
       messageMap.set(key, listForConversation);
@@ -699,24 +804,50 @@ export class Router {
       customerNotes,
       departments,
       roles,
-      employees,
+      // Everyone needs colleague names to render records; contact details and
+      // account state are only sent to people who may manage employees.
+      employees: can('employees:read') ? employees : employees.map((employee) => ({
+        id: employee.id, name: employee.name, role: employee.role, dept: employee.dept, status: employee.status
+      })),
       channels: Object.fromEntries(channels.map((channel) => [channel.id, channel])),
       customers,
       products,
-      suppliers,
-      movements,
-      purchaseRequests,
+      suppliers: suppliers.map((supplier) => ({
+        ...supplier,
+        open: purchaseRequests.filter((request) => request.supplier === supplier.id && ['Pending approval', 'Approved'].includes(String(request.status))).length
+      })),
+      movements: movements.map((movement) => ({
+        ...movement,
+        product: movement.product ?? movement.productId,
+        qty: movement.qty ?? movement.change,
+        after: movement.after ?? movement.balance,
+        ref: movement.ref ?? movement.reference ?? movement.reason,
+        when: movement.when || movement.createdAt
+      })).sort((a, b) => String(b.when).localeCompare(String(a.when))),
+      purchaseRequests: purchaseRequests.map((request) => ({
+        ...request,
+        by: request.byType === 'ai' ? String(request.by || '') : employeeName(request.requestedBy || request.by),
+        reviewer: request.reviewedBy ? employeeName(request.reviewedBy) : ''
+      })),
       orders,
       leads,
       invoices,
-      payments,
+      payments: payments.map((payment) => ({
+        ...payment,
+        verified: payment.status === 'Verified',
+        provider: payment.verifiedBy || '',
+        when: payment.when || payment.at || payment.createdAt,
+        ref: payment.ref ?? payment.reference ?? '',
+        by: payment.recordedBy ? employeeName(payment.recordedBy) : String(payment.verifiedBy || 'System')
+      })),
       expenses,
       tasks,
       conversations: conversations.map((conversation) => ({
         ...conversation,
         prio: conversation.prio ?? conversation.priority,
         cat: conversation.cat ?? conversation.category,
-        handler: conversation.handler || conversation.mode,
+        handler: conversation.mode || conversation.handler,
+        agent: conversation.agent || agents.find((agent) => agent.id === 'support' && agent.enabled)?.name || agents.find((agent) => agent.enabled && agent.id === 'sales')?.name || '',
         time: conversation.time || conversation.last,
         messages: messageMap.get(String(conversation.id)) || []
       })),
@@ -734,24 +865,33 @@ export class Router {
       approvals,
       workflows,
       workflowTriggers,
-      executions,
+      executions: executions.map((execution): Record<string, unknown> => ({
+        ...execution,
+        wf: execution.wf ?? execution.workflowId,
+        dur: execution.dur ?? execution.duration
+      })).sort((a, b) => String(b.when).localeCompare(String(a.when))),
       integrations,
-      notifications: notifications.filter((notification) => !notification.recipientId || notification.recipientId === ctx.employeeId || !notification.recipientId),
+      notifications: notifications.filter((notification) => !notification.recipientId || notification.recipientId === ctx.employeeId)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
       audit: auditLogs.map((log) => ({
         when: log.occurredAt || log.when,
-        actor: log.actor || log.actorId,
+        actor: log.actorType === 'Employee' ? employeeName(log.actor || log.actorId) : log.actorType === 'AI agent' ? agentName(log.actor || log.actorId) : (log.actor || log.actorId),
         type: log.actorType || log.type,
         action: log.action,
         res: log.resource || log.res,
         result: log.result,
         approval: log.approvalReference || log.approval || ''
-      })),
-      sessions: sessions.filter((session) => session.employeeId === ctx.employeeId),
-      sales30: metrics.find((metric) => metric.id === 'sales30')?.value || [],
-      sales30prev: metrics.find((metric) => metric.id === 'sales30prev')?.value || [],
-      salesByChannel: metrics.find((metric) => metric.id === 'salesByChannel')?.value || [],
-      convVolume: metrics.find((metric) => metric.id === 'convVolume')?.value || [],
-      aiHandled: metrics.find((metric) => metric.id === 'aiHandled')?.value || [],
+      })).sort((a, b) => String(b.when).localeCompare(String(a.when))),
+      sessions: sessions.filter((session) => session.employeeId === ctx.employeeId && session.active !== false)
+        .map((session) => ({ ...session, current: session.id === ctx.sessionId, tokenHash: undefined })),
+      sales30: series?.sales || [],
+      sales30prev: series?.previousSales || [],
+      salesByChannel: series?.salesByChannel || [],
+      convVolume: series?.conversations || [],
+      aiHandled: series?.aiHandled || [],
+      sales90: quarter?.sales || [],
+      sales90prev: quarter?.previousSales || [],
+      permissions: [...granted],
       generatedAt: new Date().toISOString()
     };
   }

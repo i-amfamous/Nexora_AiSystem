@@ -49,6 +49,8 @@
     return roleAllowed && permissionAllowed;
   };
   A.isAdmin = function () { return A.me.role === 'owner' || A.me.role === 'admin'; };
+  /* Whether the signed-in role holds a specific API permission (the server enforces it too). */
+  A.allowed = function (permission) { return !A.permissions.length || A.permissions.indexOf(permission) !== -1; };
   A.applyIdentity = function (me, context, permissions) {
     A.identity = me;
     A.permissions = permissions || [];
