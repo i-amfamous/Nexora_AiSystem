@@ -250,6 +250,38 @@ kbd { font-family: var(--font); font-size: 11px; border: 1px solid var(--border)
 .kpi-value small { font-size: 14px; font-weight: 500; color: var(--text-2); margin-right: 3px; letter-spacing: 0; }
 .kpi-delta { font-size: 12.5px; margin-top: 4px; color: var(--text-2); }
 .up { color: var(--good); } .down { color: var(--bad); }
+.balance-card {
+  --balance-bg: #e9f3ed; --balance-ink: #174a38; --balance-muted: #426653; --balance-glow: rgba(30,91,69,.09);
+  position: relative; isolation: isolate; overflow: hidden; min-height: 126px;
+  padding: 16px 18px; border: 1px solid color-mix(in srgb, var(--balance-ink) 15%, transparent);
+  border-radius: var(--radius-l); background: var(--balance-bg); color: var(--balance-ink);
+  box-shadow: inset 0 1px rgba(255,255,255,.55);
+}
+.balance-card::before, .balance-card::after { content: ""; position: absolute; z-index: -1; border: 1px solid var(--balance-glow); border-radius: 50%; pointer-events: none; }
+.balance-card::before { width: 196px; height: 196px; right: -54px; top: -112px; box-shadow: 0 0 0 12px var(--balance-glow), 0 0 0 25px var(--balance-glow); }
+.balance-card::after { width: 124px; height: 124px; right: 28px; bottom: -86px; box-shadow: 0 0 0 12px var(--balance-glow), 0 0 0 25px var(--balance-glow); }
+.balance-card .kpi-label, .balance-card .kpi-delta, .balance-card .kpi-value small { color: var(--balance-muted); }
+.balance-card .kpi-value { position: relative; z-index: 1; color: var(--balance-ink); font-size: clamp(21px, 2vw, 28px); }
+.balance-card .balance-chip { position: absolute; top: 14px; right: 18px; width: 28px; height: 21px; border: 1px solid currentColor; border-radius: 5px; opacity: .55; }
+.balance-card .balance-chip::before, .balance-card .balance-chip::after { content: ""; position: absolute; pointer-events: none; }
+.balance-card .balance-chip::before { top: 0; bottom: 0; left: 46%; border-left: 1px solid currentColor; }
+.balance-card .balance-chip::after { left: 0; right: 0; top: 47%; border-top: 1px solid currentColor; }
+.balance-card .balance-mark { position: absolute; right: 16px; bottom: 10px; font-size: 39px; line-height: 1; font-weight: 700; letter-spacing: -.08em; opacity: .1; }
+.balance-card.warn { --balance-bg: #fff3d9; --balance-ink: #725000; --balance-muted: #806722; --balance-glow: rgba(154,106,0,.1); }
+.balance-card.bad { --balance-bg: #fde8e6; --balance-ink: #8b2626; --balance-muted: #8d4b49; --balance-glow: rgba(180,46,46,.1); }
+.balance-card.income { --balance-bg: #e4f2eb; --balance-ink: #15583b; --balance-muted: #466c58; --balance-glow: rgba(43,122,75,.1); }
+.balance-card.expense { --balance-bg: #fcebdd; --balance-ink: #804016; --balance-muted: #875c3d; --balance-glow: rgba(196,104,38,.1); }
+:root[data-theme="dark"] .balance-card { box-shadow: inset 0 1px rgba(255,255,255,.06); }
+:root[data-theme="dark"] .balance-card.warn { --balance-bg: #342b19; --balance-ink: #f2ce7c; --balance-muted: #c9ad70; --balance-glow: rgba(224,176,74,.1); }
+:root[data-theme="dark"] .balance-card.bad { --balance-bg: #382120; --balance-ink: #f39b96; --balance-muted: #d79791; --balance-glow: rgba(236,123,118,.1); }
+:root[data-theme="dark"] .balance-card.income { --balance-bg: #1e3327; --balance-ink: #8cdbad; --balance-muted: #8dbb9e; --balance-glow: rgba(92,194,138,.1); }
+:root[data-theme="dark"] .balance-card.expense { --balance-bg: #38271c; --balance-ink: #e5aa7b; --balance-muted: #c9956d; --balance-glow: rgba(217,126,67,.1); }
+.finance-balances { gap: 12px; background: transparent; border: 0; }
+.finance-balances .kpi { border: 0; }
+.invoice-balance-grid { grid-template-columns: minmax(0, 1.5fr) minmax(200px, 1fr); }
+@media (max-width: 1100px) {
+  .finance-balances .kpi:nth-child(3), .finance-balances .kpi:nth-child(n+3) { border: 0; }
+}
 
 /* ---------- Badges, chips, avatars ---------- */
 .badge { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 11px; font-size: 12px; font-weight: 550; background: var(--surface-sunk); color: var(--text-2); white-space: nowrap; }

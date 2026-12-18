@@ -8,6 +8,7 @@ import { errors } from './errors.js';
 import { getSessionSecret, isProduction } from './config.js';
 import { sendMail } from './mailer.js';
 import { buildWorkspaceTemplate } from './seed.js';
+import { buildDemoRecords } from './demo-data.js';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const MIN_PASSWORD_LENGTH = 10;
@@ -100,6 +101,14 @@ export async function createWorkspaceDefaults(store: Store, businessId: string, 
       const { id, businessId: _b, createdAt: _c, updatedAt: _u, ...rest } = record as Record<string, unknown>;
       if (!id) continue;
       await store.insert(collection, { ...rest, id: String(id) }, systemCtx);
+    }
+  }
+
+  // Give local file-store workspaces a useful first-run experience. Production
+  // and PostgreSQL tenants remain free of sample business records.
+  if (!isProduction() && process.env.DATA_STORE !== 'postgres' && process.env.SEED_DEMO !== 'false') {
+    for (const row of buildDemoRecords(ownerEmployeeId)) {
+      await store.insert(row.collection, row.record, systemCtx);
     }
   }
 }

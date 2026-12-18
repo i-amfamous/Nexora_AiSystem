@@ -76,6 +76,12 @@ The client starts with an empty `window.NX` shell and receives all records from 
 `/api/v1/bootstrap` endpoint. Password resets are returned/printed locally instead of emailed in
 development.
 
+New local file-store workspaces receive 50 linked sample records across customers, products, orders,
+invoices, payments and expenses. Set `SEED_DEMO=false` to opt out. Production and PostgreSQL
+workspaces do not receive sample records. To grow an existing sample-only local workspace to 1,000
+records, run `npm run seed:demo -- <workspace-id>`; use `50` as a third argument to cap it at 50.
+The helper refuses to mix samples into workspaces containing non-sample business records.
+
 ### API documentation
 
 * Machine-readable OpenAPI 3.1 specification: [`docs/openapi.json`](docs/openapi.json)

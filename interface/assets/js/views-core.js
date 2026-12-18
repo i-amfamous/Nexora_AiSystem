@@ -313,8 +313,10 @@
 
     function kpi(label, value, delta) {
       var text = String(value == null ? 'None' : value);
-      var v = text.indexOf('GH') === 0 ? '<small>GH₵</small>' + text.replace(/^GH₵ /, '') : text;
-      return '<div class="kpi"><div class="kpi-label">' + label + '</div><div class="kpi-value">' + v + '</div><div class="kpi-delta">' + delta + '</div></div>';
+      var financial = text.indexOf('GH') === 0;
+      var v = financial ? '<small>GH₵</small>' + text.replace(/^GH₵ /, '') : text;
+      var tone = label === 'Outstanding invoices' ? (overdueAmt ? 'bad' : outstanding ? 'warn' : 'income') : label === 'Total expenses' ? 'expense' : 'income';
+      return '<div class="kpi' + (financial ? ' balance-card ' + tone : '') + '"><div class="kpi-label">' + label + '</div><div class="kpi-value">' + v + '</div><div class="kpi-delta">' + delta + '</div>' + (financial ? '<span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">N</span>' : '') + '</div>';
     }
   };
   A.actions.range = function (el) { A.state.range = el.getAttribute('data-v'); A.render(); };
@@ -660,12 +662,13 @@
     var convs = arr(NX.conversations).filter(function (v) { return v && v.customer === id; });
     var inv = arr(NX.invoices).filter(function (v) { return v && v.customer === id; });
     var bal = inv.reduce(function (a, v) { return a + v.total - v.paid; }, 0);
+    var hasOverdue = inv.some(function (v) { return v.status === 'Overdue' && Number(v.total) > Number(v.paid); });
     UI.drawer({ title: c.name,
       head: '<div class="row" style="gap:12px">' + UI.avatar(c.name, 'l') + '<div><h2>' + esc(c.name) + '</h2><div class="small muted">' + esc(c.company || 'Individual customer') + ', ' + esc(c.city) + '</div></div></div>',
       body: '<div class="grid g-3" style="gap:10px;margin-bottom:18px">' +
-          '<div class="card card-body" style="padding:12px"><div class="kpi-label">Lifetime value</div><div class="num" style="font-weight:600;font-size:16px">' + money(c.value, { dp: 0 }) + '</div></div>' +
+          '<div class="balance-card income"><div class="kpi-label">Lifetime value</div><div class="kpi-value">' + money(c.value, { dp: 0 }) + '</div><div class="kpi-delta">Total customer spend</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">N</span></div>' +
           '<div class="card card-body" style="padding:12px"><div class="kpi-label">Orders</div><div class="num" style="font-weight:600;font-size:16px">' + c.orders + '</div></div>' +
-          '<div class="card card-body" style="padding:12px"><div class="kpi-label">Balance due</div><div class="num" style="font-weight:600;font-size:16px;' + (bal ? 'color:var(--bad)' : '') + '">' + money(bal, { dp: 0 }) + '</div></div></div>' +
+          '<div class="balance-card ' + (hasOverdue ? 'bad' : bal ? 'warn' : 'income') + '"><div class="kpi-label">Balance due</div><div class="kpi-value">' + money(bal, { dp: 0 }) + '</div><div class="kpi-delta">' + (hasOverdue ? 'Includes past-due invoices' : bal ? 'Outstanding across invoices' : 'All invoices settled') + '</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">' + (hasOverdue ? '!' : 'N') + '</span></div></div>' +
         '<h3 style="margin-bottom:8px">Contact</h3><dl class="kv"><dt>Phone</dt><dd>' + esc(c.phone || '') + '</dd><dt>Email</dt><dd>' + esc(c.email || '') + '</dd><dt>Customer since</dt><dd>' + esc(c.since || '') + '</dd><dt>Account owner</dt><dd>' + esc(nm(NX.employee(c.owner), 'Unassigned')) + '</dd><dt>Identifiers</dt><dd>WhatsApp ' + esc(c.phone || '') + '<br>Email ' + esc(c.email || '') + '</dd></dl>' +
         '<h3 style="margin:18px 0 8px">Tags</h3><div class="row wrap" style="gap:6px">' + arr(c.tags).map(function (t) { return '<span class="tag">' + esc(t) + '</span>'; }).join('') + '<button class="btn ghost sm" data-act="add-tag" data-id="' + c.id + '">' + icon('plus', 'i-s') + 'Add tag</button></div>' +
         '<h3 style="margin:18px 0 8px">Conversations</h3>' + (convs.length ? convs.map(function (v) { return '<a class="row between" style="padding:8px 0;border-bottom:1px solid var(--border);color:var(--text)" href="#/inbox/' + v.id + '"><span class="row">' + UI.chan(v.channel) + esc(v.cat) + '</span>' + UI.status(v.status) + '</a>'; }).join('') : '<p class="small muted">No conversations yet.</p>') +

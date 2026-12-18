@@ -435,11 +435,11 @@
         '<section class="card mt-16"><div class="card-head"><div><h2>Outstanding balances by age</h2><div class="sub">Calculated from invoice due dates</div></div></div><table class="t"><thead><tr><th>Age</th><th class="num">Invoices</th><th class="num">Amount</th></tr></thead><tbody>' + buckets.map(function (b) { return '<tr><td>' + b.label + '</td><td class="num">' + b.count + '</td><td class="num">' + money(b.amount) + '</td></tr>'; }).join('') + '</tbody></table></section>';
     }
     return '<div class="page">' + head('Finance', 'Invoices, payments and expenses recorded in Nexora.', '<button class="btn" data-act="new-expense">' + icon('plus', 'i-s') + 'Expense</button><button class="btn primary" data-act="new-invoice">' + icon('plus', 'i-s') + 'New invoice</button>') +
-      '<section class="kpis" style="margin-bottom:20px">' +
-        '<div class="kpi"><div class="kpi-label">Outstanding</div><div class="kpi-value"><small>GH₵</small>' + money(outstanding, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + invoices.filter(function (v) { return (Number(v.total) || 0) > (Number(v.paid) || 0); }).length + ' invoices</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Overdue</div><div class="kpi-value" style="color:var(--bad)"><small>GH₵</small>' + money(overdueAmt, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + overdue.length + ' invoices' + (oldest ? ', oldest ' + oldest + ' days' : '') + '</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Received</div><div class="kpi-value"><small>GH₵</small>' + money(received, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + unverified.length + ' manual, not yet verified</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Expenses</div><div class="kpi-value"><small>GH₵</small>' + money(exp, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + pendingExp + ' waiting for approval</div></div></section>' +
+      '<section class="kpis finance-balances" style="margin-bottom:20px" aria-label="Financial balances">' +
+        '<div class="kpi balance-card ' + (outstanding ? 'warn' : 'income') + '"><div class="kpi-label">Outstanding</div><div class="kpi-value"><small>GH₵</small>' + money(outstanding, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + invoices.filter(function (v) { return (Number(v.total) || 0) > (Number(v.paid) || 0); }).length + ' invoices to collect</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">N</span></div>' +
+        '<div class="kpi balance-card ' + (overdueAmt ? 'bad' : 'income') + '"><div class="kpi-label">Overdue</div><div class="kpi-value"><small>GH₵</small>' + money(overdueAmt, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + overdue.length + ' invoices' + (oldest ? ', oldest ' + oldest + ' days' : '') + '</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">' + (overdueAmt ? '!' : 'N') + '</span></div>' +
+        '<div class="kpi balance-card income"><div class="kpi-label">Received</div><div class="kpi-value"><small>GH₵</small>' + money(received, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + unverified.length + ' manual, not yet verified</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">N</span></div>' +
+        '<div class="kpi balance-card expense"><div class="kpi-label">Expenses</div><div class="kpi-value"><small>GH₵</small>' + money(exp, { dp: 0, bare: true }) + '</div><div class="kpi-delta">' + pendingExp + ' waiting for approval</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">N</span></div></section>' +
       tabBar('finance', [['', 'Invoices', invoices.length], ['payments', 'Payments', payments.length], ['expenses', 'Expenses', expenses.length], ['summary', 'Summary']], tab) + body + '</div>';
   };
   /* Deep links emitted by payment reminders land on a specific invoice. */
@@ -450,13 +450,12 @@
     var payments = arr(NX.payments).filter(function (p) { return p && p.invoice === v.id; });
     UI.drawer({ title: v.id,
       head: '<div class="row" style="gap:8px"><h2>' + esc(v.id) + '</h2>' + UI.status(v.status) + '</div><div class="small muted mt-8">' + esc(nm(cust)) + '. Issued ' + esc(v.issued || '') + ', due ' + esc(v.due || '') + '</div>',
-      body: '<div class="card"><table class="t"><tbody>' +
+      body: '<div class="grid g-2 invoice-balance-grid"><div class="card"><table class="t"><tbody>' +
           '<tr><td class="muted">Customer</td><td class="strong">' + esc(nm(cust)) + '</td></tr>' +
           (v.order ? '<tr><td class="muted">Order</td><td><a href="#/orders/o/' + v.order + '">' + v.order + '</a></td></tr>' : '') +
           '<tr><td class="muted">Invoice total</td><td class="num strong">' + money(v.total) + '</td></tr>' +
           '<tr><td class="muted">Recorded payments</td><td class="num">' + money(v.paid) + '</td></tr>' +
-          '<tr><td class="muted">Outstanding balance</td><td class="num strong">' + money(bal) + '</td></tr>' +
-        '</tbody></table></div>' +
+        '</tbody></table></div><div class="balance-card ' + (bal ? (v.status === 'Overdue' ? 'bad' : 'warn') : 'income') + '"><div class="kpi-label">Outstanding balance</div><div class="kpi-value">' + money(bal, { dp: 0 }) + '</div><div class="kpi-delta">' + (bal ? (v.status === 'Overdue' ? 'Past due. Follow up with the customer.' : 'Due ' + esc(v.due || '')) : 'Invoice fully settled') + '</div><span class="balance-chip" aria-hidden="true"></span><span class="balance-mark" aria-hidden="true">' + (bal ? (v.status === 'Overdue' ? '!' : 'N') : 'N') + '</span></div></div>' +
         '<h3 style="margin:20px 0 10px">Payments</h3>' +
         (payments.length ? '<div class="card"><table class="t"><thead><tr><th>Payment</th><th>Method</th><th class="num">Amount</th><th>Verification</th></tr></thead><tbody>' +
           payments.map(function (p) { return '<tr><td class="strong">' + esc(p.id) + '<div class="small faint">' + esc(UI.when(p.when || '')) + '</div></td><td>' + esc(p.method || '') + '</td><td class="num">' + money(p.amount || 0) + '</td><td>' + (p.verified ? '<span class="badge good">Verified</span>' : '<span class="badge warn">Manual</span>') + '</td></tr>'; }).join('') +

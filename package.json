@@ -10,6 +10,7 @@
     "dev": "tsc -p tsconfig.json --watch",
     "test": "npm run build && node --test tests/*.test.js",
     "migrate": "node dist/scripts/migrate.js",
+    "seed:demo": "npm run build && node dist/scripts/seed-demo-data.js",
     "openapi": "node dist/scripts/write-openapi.js",
     "backup": "bash scripts/backup.sh",
     "restore": "bash scripts/restore.sh",
